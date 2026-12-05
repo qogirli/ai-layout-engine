@@ -75,9 +75,18 @@ if [ -n "$failed" ]; then
     note "pre-check with soft pour corridors: no solution for $failed"
     DIAG_OUT=$out/infeasible $PY "$pipeline_dir/diagnose_infeasible.py" "$data" "$variant" "$failed" 10 > "$out/diagnose.log" 2>&1
     note "pre-check diagnosis written (infeasible/summary.txt)"
-    exit 0
+    # second chance (12-05, 8:4 and 10:2: Z1 needed holes + clearance + inset): no zone-edge inset in the zones that failed -- it is only a reserve
+    # for neighbours placed later, the clearance to every part already placed or fixed stays; nothing else is relaxed
+    export INSET_OFF_ZONES=$failed
+    SEQUENTIAL=1 FEASIBILITY_ONLY=1 ONLY_ZONES=$CHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck_inset.json" "${PRECHECK_SECONDS:-45}" > "$out/precheck_inset.log" 2>&1
+    failed_again=$(failed_zones_of "$out/precheck_inset.json"); [ -f "$out/precheck_inset.json" ] || failed_again=$failed
+    if [ -n "$failed_again" ]; then
+        note "pre-check with the zone-edge inset off for $failed: still no solution for $failed_again"; exit 0
+    fi
+    note "pre-check passed with the zone-edge inset off for $failed"
+else
+    note "pre-check passed (soft pour corridors)"
 fi
-note "pre-check passed (soft pour corridors)"
 STOP_ON_FAIL=1 SEQUENTIAL=1 $PY module_place.py "$out/plan23_floorplan.json" "$out/plan23_sequential.json" "${PLACE_SECONDS:-150}" > "$out/plan23_sequential.log" 2>&1
 note "full placement finished"
 if ! $PY -c "import json,sys; sys.exit(0 if not json.load(open(sys.argv[1])).get('failed_zones') else 1)" "$out/plan23_sequential.json" 2>/dev/null; then

@@ -100,6 +100,10 @@ BORROW_PENALTY = int(os.environ.get('BORROW_PENALTY', 1500))   # per part placed
 # trunk net at that cost per part and copper layer (objective units, 0.1 mm of wire at weight 1 each). 12-05 run 5: with hard corridors
 # Z1 and Z2 have no solution (U5 / RL1, R93 / T4 / CX2): the trunk router on the finished board re-routes around the real parts.
 KEEPOUT_PENALTY = int(os.environ.get('KEEPOUT_PENALTY', 0))
+# INSET_OFF_ZONES=Z1_...,Z2_...: no zone-edge inset for the high-voltage parts of these zones. The inset (half the part's class clearance) is a reserve for
+# the neighbours placed later; the clearance to every part already placed or fixed is kept either way. 12-05: with 17 fixed terminals Z1 of the 8:4 and
+# 10:2 variants had no place left for four 1206 bleeder resistors until this reserve was dropped (diagnose_infeasible: needs holes + clearance + inset).
+INSET_OFF_ZONES = set(filter(None, os.environ.get('INSET_OFF_ZONES', '').split(',')))
 soft_violations = []   # (ref, layer, 0/1 variable) of the group being built
 corridor_overlaps = []   # [ref, layer, zone] of the parts that gave up a soft corridor (written to the result)
 FORCE_TOP_PREFIX = ('LED', 'TP', 'SW', 'KEY', 'BUZ')            # must be visible / reachable
@@ -562,7 +566,7 @@ for group in GROUPS:
                 separate((V[a]['x'], V[a]['y'], V[a]['xe'], V[a]['ye']), (V[b]['x'], V[b]['y'], V[b]['xe'], V[b]['ye']), q(5.0))
     for r in refs:
         own = max([CLASS_CLEARANCE.get(n, 0.2) for n in part_nets(r)] + [0.2])
-        if own >= 2.5 and 'inset' not in DEBUG_OFF:
+        if own >= 2.5 and 'inset' not in DEBUG_OFF and zone_of[r] not in INSET_OFF_ZONES:
             inset = q(own / 2 + CLEAR_MARGIN)
             for flag, g in V[r]['inzone']:
                 rect = ZR[g]
