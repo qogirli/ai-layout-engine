@@ -1,0 +1,54 @@
+name: 跑一个流水线脚本（诊断/单项）
+
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: pipeline/ 下的脚本名
+        default: diagnose_input_zone.sh
+      args:
+        description: 脚本参数（数据目录之后的部分）
+        default: "10:4"
+      results_dir:
+        description: 要推回私有仓库的结果目录
+        default: results/diagnose
+      data_ref:
+        description: 私有数据仓库的分支
+        default: master
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - name: 拉引擎代码（本仓库）
+        uses: actions/checkout@v4
+        with:
+          path: engine
+      - name: 拉板子数据（私有仓库，部署密钥）
+        uses: actions/checkout@v4
+        with:
+          repository: qogirli/ai-layout-f1-power
+          ref: ${{ inputs.data_ref }}
+          ssh-key: ${{ secrets.DATA_REPO_DEPLOY_KEY }}
+          path: data
+      - uses: ./engine/.github/actions/setup
+      - name: 运行（输出只写进私有仓库的文件）
+        run: bash "engine/pipeline/${{ inputs.script }}" data ${{ inputs.args }}
+      - name: 结果推回私有仓库
+        if: always()
+        working-directory: data
+        run: |
+          [ -d "${{ inputs.results_dir }}" ] || { echo "no results"; exit 0; }
+          git config user.name "ai-layout-engine actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add -f "${{ inputs.results_dir }}"
+          git commit -q -m "${{ inputs.script }} ${{ inputs.args }}：GitHub Actions 运行 ${{ github.run_id }} 的结果" || exit 0
+          for attempt in 1 2 3 4 5 6; do
+            git pull -q --rebase origin "${{ inputs.data_ref }}" && git push -q origin "HEAD:${{ inputs.data_ref }}" && exit 0
+            sleep $((attempt * 7))
+          done
+          exit 1
