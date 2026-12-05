@@ -63,13 +63,13 @@ cd "$data/stage2_cpsat"
 # (a) hard corridors: information only (run 5: Z1 and Z2 have no room for every part beside the corridors)
 # (b) soft corridors (KEEPOUT_PENALTY): a part may overlap the corridor of a foreign net at a cost; this one has to pass, the trunk router
 #     on the finished board then goes around the real parts
-CHECK_ZONES=${CHECK_ZONES:-Z1_ACInput_EMI,Z2_Heater,Z5_FlybackPrimary}   # Z5 takes T2 (zone_override)
+CHECK_ZONES=${CHECK_ZONES:-Z1_ACInput_EMI,Z3_Rectifier_Bus,Z4_IPM_Motor,Z2_Heater,Z5_FlybackPrimary}   # the zones the pour corridors run through; Z5 takes T2 (zone_override)
 export KEEPOUT_PENALTY=${KEEPOUT_PENALTY:-30000}
 failed_zones_of() { $PY -c "import json,sys; print(','.join(z for z in json.load(open(sys.argv[1])).get('failed_zones', []) if '#' not in z))" "$1" 2>/dev/null; }
-SEQUENTIAL=1 FEASIBILITY_ONLY=1 KEEPOUT_PENALTY=0 ONLY_ZONES=$CHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck_hard.json" "${PRECHECK_SECONDS:-30}" > "$out/precheck_hard.log" 2>&1
+SEQUENTIAL=1 FEASIBILITY_ONLY=1 KEEPOUT_PENALTY=0 ONLY_ZONES=$CHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck_hard.json" "${PRECHECK_SECONDS:-45}" > "$out/precheck_hard.log" 2>&1
 hard_failed=$(failed_zones_of "$out/precheck_hard.json"); [ -f "$out/precheck_hard.json" ] || hard_failed=$CHECK_ZONES
 if [ -n "$hard_failed" ]; then note "pre-check with hard pour corridors: no solution for $hard_failed"; else note "pre-check with hard pour corridors: every zone has room"; fi
-SEQUENTIAL=1 FEASIBILITY_ONLY=1 ONLY_ZONES=$CHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck.json" "${PRECHECK_SECONDS:-30}" > "$out/precheck.log" 2>&1
+SEQUENTIAL=1 FEASIBILITY_ONLY=1 ONLY_ZONES=$CHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck.json" "${PRECHECK_SECONDS:-45}" > "$out/precheck.log" 2>&1
 failed=$(failed_zones_of "$out/precheck.json"); [ -f "$out/precheck.json" ] || failed=$CHECK_ZONES
 if [ -n "$failed" ]; then
     note "pre-check with soft pour corridors: no solution for $failed"
@@ -81,7 +81,11 @@ note "pre-check passed (soft pour corridors)"
 STOP_ON_FAIL=1 SEQUENTIAL=1 $PY module_place.py "$out/plan23_floorplan.json" "$out/plan23_sequential.json" "${PLACE_SECONDS:-150}" > "$out/plan23_sequential.log" 2>&1
 note "full placement finished"
 if ! $PY -c "import json,sys; sys.exit(0 if not json.load(open(sys.argv[1])).get('failed_zones') else 1)" "$out/plan23_sequential.json" 2>/dev/null; then
-    note "full placement infeasible"; exit 0
+    failed=$(failed_zones_of "$out/plan23_sequential.json")
+    note "full placement infeasible in ${failed:-?}"
+    # which parts and rules make that zone infeasible (the zone alone, around the fixed terminals and corridors)
+    [ -n "$failed" ] && DIAG_OUT=$out/infeasible $PY "$pipeline_dir/diagnose_infeasible.py" "$data" "$variant" "$failed" 10 > "$out/diagnose.log" 2>&1 && note "diagnosis written (infeasible/summary.txt)"
+    exit 0
 fi
 
 build_candidate "$out/plan23_sequential.json" "CP15_$tag" "$out/plan23_floorplan.json" > "$out/build_CP15.log" 2>&1
