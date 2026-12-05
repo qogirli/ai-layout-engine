@@ -32,8 +32,8 @@ def say(text=''):
 
 # rule families: (name, change to the floorplan dict, DEBUG_OFF family)
 FAMILIES = [
-    ('keepouts_F.Cu', lambda f: f.get('trunk_keepouts', {}).pop('F.Cu', None), None),
-    ('keepouts_B.Cu', lambda f: f.get('trunk_keepouts', {}).pop('B.Cu', None), None),
+    ('keepouts_F.Cu', lambda f: [f.get(k, {}).pop('F.Cu', None) for k in ('trunk_keepouts', 'trunk_keepouts_by_net')], None),
+    ('keepouts_B.Cu', lambda f: [f.get(k, {}).pop('B.Cu', None) for k in ('trunk_keepouts', 'trunk_keepouts_by_net')], None),
     ('ladders', lambda f: f.update(ladders=[]), None),
     ('pin_order', lambda f: f.update(pin_order=[]), None),
     ('pin_align', lambda f: f.update(pin_align=[]), None),

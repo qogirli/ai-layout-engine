@@ -8,10 +8,19 @@
 # stage names and times are printed here.
 set -u
 pipeline_dir=$(cd "$(dirname "$0")" && pwd)
-data=$(cd "$1" && pwd); variant=$2; tag=${variant/:/_}
+data=$(cd "$1" && pwd); variant=$2
+resume=${RESUME_FROM:-}; case "$variant" in *:resume) resume=feedback; variant=${variant%:resume};; esac   # "10:3:resume" = variant 10:3 from the feedback step on
+tag=${variant/:/_}
 PY=${PY:-python3}; export KICAD_PYTHON=${KICAD_PYTHON:-$PY} PYTHONUTF8=1 PYTHONUNBUFFERED=1
 out=$data/results/stage3/CP15/variant_$tag; work=$out/trunk_first; status=$out/status.txt
-rm -rf "$out"; mkdir -p "$work"
+# resume (RESUME_FROM=feedback or a variant written "10:3:resume"): the trunk-first loop of this variant is already in the variant folder
+# (hv_trunks_final.json ...): skip the variant check and the loop, redo everything from the feedback step on (after a change in the full placement)
+if [ -n "$resume" ]; then
+    rm -f "$out"/plan23_* "$out"/precheck* "$out"/trunks_CP15* "$out"/cand_CP15_* "$out"/diagnose.log "$out"/build_CP15.log "$out"/feedback.log; rm -rf "$out/infeasible"
+else
+    rm -rf "$out"
+fi
+mkdir -p "$work"
 note() { echo "$1 $(date -u +%FT%TZ)" | tee -a "$status"; }
 # keep the private repository small: of the loop's boards (3 MB each) only the last one stays, the rest can be rebuilt from hv_place_<n>.json
 prune() {
@@ -24,16 +33,22 @@ trap prune EXIT
 
 source "$pipeline_dir/common.sh"
 
-note "start variant $variant"
-cd "$data/stage2_cpsat"
-PICK_VARIANT=$variant PICK_SKIP_SOLVE=${SKIP_PICK:-} $PY pick_floorplan.py plan22_floorplan.json "$out/plan22b_floorplan.json" "${PICK_SECONDS:-30}" > "$out/pick.log" 2>&1
-if [ ! -f "$out/plan22b_floorplan.json" ]; then note "variant infeasible"; exit 0; fi
-note "variant feasible"
+if [ -n "$resume" ]; then
+    note "start variant $variant (resumed at $resume, loop result reused)"
+    for f in "$out/plan22b_floorplan.json" "$work/hv_trunks_final.json" "$work/hv_place_final.json"; do [ -f "$f" ] || { note "cannot resume: $f missing"; exit 0; }; done
+else
+    note "start variant $variant"
+    cd "$data/stage2_cpsat"
+    PICK_VARIANT=$variant PICK_SKIP_SOLVE=${SKIP_PICK:-} $PY pick_floorplan.py plan22_floorplan.json "$out/plan22b_floorplan.json" "${PICK_SECONDS:-30}" > "$out/pick.log" 2>&1
+    if [ ! -f "$out/plan22b_floorplan.json" ]; then note "variant infeasible"; exit 0; fi
+    note "variant feasible"
 
+    cd "$data/stage3_pi"
+    $PY trunk_first_loop.py "$out/plan22b_floorplan.json" "$work" 20 "${LOOP_SECONDS:-60}" > "$work/loop_stdout.log" 2>&1
+    note "trunk-first loop finished"
+    if [ ! -f "$work/hv_trunks_final.json" ]; then note "pours still clash: no full placement"; exit 0; fi
+fi
 cd "$data/stage3_pi"
-$PY trunk_first_loop.py "$out/plan22b_floorplan.json" "$work" 20 "${LOOP_SECONDS:-60}" > "$work/loop_stdout.log" 2>&1
-note "trunk-first loop finished"
-if [ ! -f "$work/hv_trunks_final.json" ]; then note "pours still clash: no full placement"; exit 0; fi
 
 $PY trunk_feedback.py "$work/hv_trunks_final.json" "$out/plan22b_floorplan.json" "$work/hv_place_final.json" "$out/plan23_floorplan.json" > "$out/feedback.log" 2>&1
 if [ ! -f "$out/plan23_floorplan.json" ]; then note "trunk feedback failed (see feedback.log)"; exit 0; fi
@@ -41,17 +56,24 @@ cd "$data/stage2_cpsat"
 # pre-check (seconds): can every high-voltage zone take its remaining parts around the fixed terminals and the pour corridors?
 # Without an objective the solver stops at the first solution, so a zone that cannot be done is known at once instead of after the
 # 45 minutes the full placement takes; for those zones the deletion filter (diagnose_infeasible.py) says which parts and rules are the cause.
-CHECK_ZONES=${CHECK_ZONES:-Z1_ACInput_EMI,Z2_Heater}   # the two zones that were infeasible in run 4 (the others solved)
+# (a) hard corridors: information only (run 5: Z1 and Z2 have no room for every part beside the corridors)
+# (b) soft corridors (KEEPOUT_PENALTY): a part may overlap the corridor of a foreign net at a cost; this one has to pass, the trunk router
+#     on the finished board then goes around the real parts
+CHECK_ZONES=${CHECK_ZONES:-Z1_ACInput_EMI,Z2_Heater}
+export KEEPOUT_PENALTY=${KEEPOUT_PENALTY:-30000}
+failed_zones_of() { $PY -c "import json,sys; print(','.join(z for z in json.load(open(sys.argv[1])).get('failed_zones', []) if '#' not in z))" "$1" 2>/dev/null; }
+SEQUENTIAL=1 FEASIBILITY_ONLY=1 KEEPOUT_PENALTY=0 ONLY_ZONES=$CHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck_hard.json" "${PRECHECK_SECONDS:-30}" > "$out/precheck_hard.log" 2>&1
+hard_failed=$(failed_zones_of "$out/precheck_hard.json"); [ -f "$out/precheck_hard.json" ] || hard_failed=$CHECK_ZONES
+if [ -n "$hard_failed" ]; then note "pre-check with hard pour corridors: no solution for $hard_failed"; else note "pre-check with hard pour corridors: every zone has room"; fi
 SEQUENTIAL=1 FEASIBILITY_ONLY=1 ONLY_ZONES=$CHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck.json" "${PRECHECK_SECONDS:-30}" > "$out/precheck.log" 2>&1
-failed=$($PY -c "import json,sys; print(','.join(z for z in json.load(open(sys.argv[1])).get('failed_zones', []) if '#' not in z))" "$out/precheck.json" 2>/dev/null)
-if [ -z "$failed" ] && [ ! -f "$out/precheck.json" ]; then failed=$CHECK_ZONES; fi
+failed=$(failed_zones_of "$out/precheck.json"); [ -f "$out/precheck.json" ] || failed=$CHECK_ZONES
 if [ -n "$failed" ]; then
-    note "pre-check: no solution for $failed"
+    note "pre-check with soft pour corridors: no solution for $failed"
     DIAG_OUT=$out/infeasible $PY "$pipeline_dir/diagnose_infeasible.py" "$data" "$variant" "$failed" 10 > "$out/diagnose.log" 2>&1
     note "pre-check diagnosis written (infeasible/summary.txt)"
     exit 0
 fi
-note "pre-check passed"
+note "pre-check passed (soft pour corridors)"
 STOP_ON_FAIL=1 SEQUENTIAL=1 $PY module_place.py "$out/plan23_floorplan.json" "$out/plan23_sequential.json" "${PLACE_SECONDS:-150}" > "$out/plan23_sequential.log" 2>&1
 note "full placement finished"
 if ! $PY -c "import json,sys; sys.exit(0 if not json.load(open(sys.argv[1])).get('failed_zones') else 1)" "$out/plan23_sequential.json" 2>/dev/null; then

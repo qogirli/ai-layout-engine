@@ -92,6 +92,12 @@ GROUPS = [[s_ for z in g if z in SUBZONES or (z == BZ and ISOLATION_PLAN) for s_
 GROUPS = [g for g in GROUPS if g]
 if os.environ.get('ONLY_ZONES'): GROUPS = [g for g in GROUPS if set(g) & set(os.environ['ONLY_ZONES'].split(','))]   # quick tests
 BORROW_PENALTY = int(os.environ.get('BORROW_PENALTY', 1500))   # per part placed outside its home zone (objective units)
+# pour corridors (trunk keepouts) are hard for the placer unless KEEPOUT_PENALTY > 0: then a part may overlap the corridor of a foreign
+# trunk net at that cost per part and copper layer (objective units, 0.1 mm of wire at weight 1 each). 12-05 run 5: with hard corridors
+# Z1 and Z2 have no solution (U5 / RL1, R93 / T4 / CX2): the trunk router on the finished board re-routes around the real parts.
+KEEPOUT_PENALTY = int(os.environ.get('KEEPOUT_PENALTY', 0))
+soft_violations = []   # (ref, layer, 0/1 variable) of the group being built
+corridor_overlaps = []   # [ref, layer, zone] of the parts that gave up a soft corridor (written to the result)
 FORCE_TOP_PREFIX = ('LED', 'TP', 'SW', 'KEY', 'BUZ')            # must be visible / reachable
 HOT = {'U6', 'U2', 'Q4', 'D7', 'R89', 'R53', 'HS4', 'HS2', 'BLOCK_HS1', 'BLOCK_HS3'}
 GLOBAL = {'PGND', 'SGND', '+5V', '+15V', '+24V', 'MCU_+15V', 'PE'}
@@ -321,6 +327,7 @@ for group in GROUPS:
     zx0, zy0 = min(r_[0] for r_ in usable), min(r_[1] for r_ in usable)
     zx1, zy1 = max(r_[2] for r_ in usable), max(r_[3] for r_ in usable)
     m = cp_model.CpModel(); V = {}
+    soft_violations.clear()
     def expr(choices, values):
         return sum(c * v for c, v in zip(choices, values))
     for r in refs:
@@ -377,7 +384,7 @@ for group in GROUPS:
             else:
                 m.add(x >= gx0).only_enforce_if(flag); m.add(y >= gy0).only_enforce_if(flag)
                 m.add(xe <= gx1).only_enforce_if(flag); m.add(ye <= gy1).only_enforce_if(flag)
-        V[r] = dict(o=o, x=x, y=y, xe=xe, ye=ye, ix=ix, iy=iy, bx=bx, by=by, top=top, pb=pb, hb=hb, opts=opts, inzone=list(zip(d, allowed)), own=own)
+        V[r] = dict(o=o, x=x, y=y, xe=xe, ye=ye, w=w, h=h, ix=ix, iy=iy, bx=bx, by=by, top=top, pb=pb, hb=hb, opts=opts, inzone=list(zip(d, allowed)), own=own)
         if r in SEGMENT_OF:
             seg = SEGMENT_OF[r]; half = q(ISOLATION / 2); line = q(seg['line'])
             along, along_end = (y, ye) if seg['axis'] == 'v' else (x, xe)
@@ -496,7 +503,23 @@ for group in GROUPS:
                 if not blocked: continue
                 KX, KY = [], []
                 for r in members:
-                    if isinstance(V[r][A], list): KX += V[r][A]; KY += V[r][B_]
+                    if KEEPOUT_PENALTY > 0:
+                        # soft corridor: the part is subject to the keepout only while `ok`; giving it up costs KEEPOUT_PENALTY
+                        ok = m.new_bool_var(f'{r}ko{layer}ok'); viol = m.new_bool_var(f'{r}ko{layer}viol')
+                        if isinstance(V[r][A], list):   # THT pad clusters occupy this layer whatever the side
+                            for k_, (ax, ay) in enumerate(zip(V[r][A], V[r][B_])):
+                                KX.append(m.new_optional_interval_var(ax.start_expr(), ax.size_expr(), ax.end_expr(), ok, f'{r}ko{layer}{k_}sx'))
+                                KY.append(m.new_optional_interval_var(ay.start_expr(), ay.size_expr(), ay.end_expr(), ok, f'{r}ko{layer}{k_}sy'))
+                            m.add_bool_or([ok, viol]); m.add_implication(viol, ok.Not())
+                        else:
+                            side = V[r]['top'] if A == 'ix' else V[r]['top'].Not()
+                            present = m.new_bool_var('')
+                            m.add_bool_and([side, ok]).only_enforce_if(present); m.add_bool_or([side.Not(), ok.Not()]).only_enforce_if(present.Not())
+                            KX.append(m.new_optional_interval_var(V[r]['x'], V[r]['w'], V[r]['xe'], present, f'{r}ko{layer}sx'))
+                            KY.append(m.new_optional_interval_var(V[r]['y'], V[r]['h'], V[r]['ye'], present, f'{r}ko{layer}sy'))
+                            m.add_bool_or([ok, side.Not(), viol]); m.add_implication(viol, ok.Not()); m.add_implication(viol, side)
+                        soft_violations.append((r, layer, viol))
+                    elif isinstance(V[r][A], list): KX += V[r][A]; KY += V[r][B_]
                     else: KX.append(V[r][A]); KY.append(V[r][B_])
                 for k_, (a0, b0, a1, b1) in enumerate(blocked):
                     KX.append(m.new_fixed_size_interval_var(a0, a1 - a0, f'ko{layer}{k_}x')); KY.append(m.new_fixed_size_interval_var(b0, b1 - b0, f'ko{layer}{k_}y'))
@@ -724,7 +747,9 @@ for group in GROUPS:
         terms.append(weight * (hx - lx + hy - ly))
     terms.append(BOTTOM_PENALTY * sum(V[r]['top'].Not() for r in refs if len(V[r]['opts']) > 4))
     terms.append(BORROW_PENALTY * sum(flag for r in refs for flag, g in V[r]['inzone'] if g not in V[r]['own']))
+    if soft_violations: terms.append(KEEPOUT_PENALTY * sum(v for _, _, v in soft_violations))
     if not os.environ.get('FEASIBILITY_ONLY'): m.minimize(sum(terms))
+    elif soft_violations: m.minimize(KEEPOUT_PENALTY * sum(v for _, _, v in soft_violations))   # feasibility run: fewest given-up corridors
     solver = cp_model.CpSolver(); solver.parameters.max_time_in_seconds = SECONDS * max(1.0, len(refs) / 30); solver.parameters.num_workers = os.cpu_count() or 8
     if os.environ.get('HINT_FIX'): solver.parameters.fix_variables_to_their_hinted_value = True   # test: is the hint feasible in this model?
     if os.environ.get('LADDER_CORE'): solver.parameters.num_workers = 1
@@ -732,6 +757,10 @@ for group in GROUPS:
     if os.environ.get('LADDER_CORE') and status == cp_model.INFEASIBLE:
         print('    ladder core:', [m.proto.variables[i].name for i in solver.sufficient_assumptions_for_infeasibility()])
     print(f'{"+".join(g[:3] for g in group):22s} parts {len(refs):3d} loops {nloop:2d} decaps {ndecap:3d} {solver.status_name(status)} {solver.wall_time:.0f}s objective {solver.objective_value if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None}', flush=True)
+    if soft_violations and status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        given_up = sorted({(r, layer) for r, layer, v in soft_violations if solver.value(v)})
+        print(f'    soft pour corridors: {len(given_up)} of {len(soft_violations)} part-layers overlap a foreign corridor', given_up if given_up else '', flush=True)
+        corridor_overlaps.extend([r, layer, '+'.join(group)] for r, layer in given_up)
     # keep the hint (the per-zone solution) for this group when the joint solve is not better on the locked pairs:
     # fewer pairs over their limit first, then less total overshoot
     def lock_score(rows): return (sum(1 for a, b, mx, d in rows if mx and d > mx + 0.05), round(sum(max(0.0, d - mx) for a, b, mx, d in rows if mx), 1))
@@ -775,5 +804,6 @@ for group in GROUPS:
                          primary_box=absolute(p['primary_box']), secondary_box=absolute(p['secondary_box']))
 json.dump({'zones_mm': {z: [v / Q for v in r] for z, r in ZR.items()}, 'parts': expand_blocks({k: v for k, v in result.items() if k in comps}),
            'failed_zones': [z for z, v in result.items() if v is None],
+           'corridor_overlaps': corridor_overlaps,
            'pairs': [dict(a=a, b=b, max_mm=mx, distance_mm=d) for a, b, mx, d in pair_report]}, open(OUT_PATH, 'w'), indent=1)
 print('wrote', OUT_PATH, 'failed', [z for z, v in result.items() if v is None])
