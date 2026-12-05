@@ -12,6 +12,9 @@ on:
       passes2:
         description: Freerouting 第二遍（其余网络）最多遍数
         default: "25"
+      isolation_rule:
+        description: 填 1 则给布线器加"普通信号网络离副边铜皮 6 mm"规则（副边 NC 脚做成 DSN 里的伪网络）；0 则只让 KiCad DRC 检查
+        default: "0"
       data_ref:
         description: 私有数据仓库的分支
         default: master
@@ -50,6 +53,7 @@ jobs:
       - name: 铜皮 + 布线 + 检查（输出只写进私有仓库的文件）
         env:
           PUBLISH_BRANCH: ${{ inputs.data_ref }}
+          ISOLATION_RULE: ${{ inputs.isolation_rule }}
         run: bash engine/pipeline/route_variant.sh data "${{ matrix.variant }}" "${{ inputs.passes1 }}" "${{ inputs.passes2 }}"
       - name: 结果推回私有仓库
         if: always()

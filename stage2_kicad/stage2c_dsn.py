@@ -3,7 +3,7 @@ KiCad's exporter writes one clearance per class; Freerouting also reads
 (class_class (classes A B) (rule (clearance X))) in the network section, which is how the
 stage-1 clearance matrix (written by stage2c_rules.py) reaches the router.
 usage: <KiCad python> stage2c_dsn.py board.kicad_pcb out.dsn"""
-import sys, os, json, re
+import sys, os, json, re, math
 from pathlib import Path
 import pcbnew
 
@@ -29,6 +29,24 @@ rules, skipped = [], []
 # In the DSN, pins with no net (T3 pins 9, 10 on the secondary side) fall into kicad_default, so a
 # Default - IsolatedSecondary rule would fence T3's own secondary pins off; KiCad DRC still checks it.
 DSN_SKIP = {('Default', 'IsolatedSecondary')}
+# ISOLATION_RULE=1 (12-05, cp14 test: 13 of 15 DRC clearance errors were Default nets 1.4-5.9 mm from isolated-secondary copper): give the router the
+# 6 mm rule against the Default class as well. The fence around T3's own pins is avoided by moving every no-net pad whose nearest pad on the same
+# footprint is isolated-secondary into that class, as a one-pin pseudo net that exists only in the DSN (the board keeps its netlist).
+iso_nc_pins = []
+if os.environ.get('ISOLATION_RULE') == '1':
+    DSN_SKIP = set()
+    for footprint in board.Footprints():
+        pads = list(footprint.Pads())
+        for pad in pads:
+            if pad.GetNetname(): continue
+            others = [(math.hypot(pad.GetPosition().x - other.GetPosition().x, pad.GetPosition().y - other.GetPosition().y), other) for other in pads if other.GetNetname()]
+            if others and min(others, key=lambda item: item[0])[1].GetNet().GetNetClassName() == 'IsolatedSecondary':
+                iso_nc_pins.append(f'{footprint.GetReference()}-{pad.GetNumber()}')
+    if iso_nc_pins:
+        first_class = text.index('\n    (class ', text.index('(network'))
+        text = text[:first_class] + ''.join(f'\n    (net "NC_{pin}"\n      (pins {pin})\n    )' for pin in iso_nc_pins) + text[first_class:]
+        match = re.search(r'\n    \(class IsolatedSecondary ', text)
+        if match: text = text[:match.end()] + ' '.join(f'"NC_{pin}"' for pin in iso_nc_pins) + ' ' + text[match.end():]
 for a, b, value in matrix['pairs']:
     if (a, b) in DSN_SKIP or (b, a) in DSN_SKIP:
         continue
@@ -64,4 +82,4 @@ for name in OUTER_ONLY:
         new_block = block[:circuit + len('(circuit')] + '\n        (use_layer F.Cu B.Cu)' + block[circuit + len('(circuit'):]
     text = text[:match.start()] + new_block + text[block_end + 1:]; restricted.append(name)
 dsn_path.write_text(text, encoding='utf-8')
-print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', restricted)
+print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', restricted, '| isolation rule pseudo nets:', iso_nc_pins)
