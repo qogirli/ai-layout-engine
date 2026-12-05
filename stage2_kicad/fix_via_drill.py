@@ -4,7 +4,9 @@ KiCad's session import takes the via diameter from the Freerouting padstack ("Vi
 class of the via's net: 0.6 mm vias on a power-rail net came back with the rail class drill 0.5 mm, an annular ring of 0.05 mm
 (cp14 re-test: 9 vias, DRC annular_width).  All three padstacks of the DSN have drill = diameter / 2, so a via whose ring is
 below the minimum gets that drill back.
-usage: python fix_via_drill.py board.kicad_pcb [minimum ring in mm, default 0.1]"""
+Same pass, tracks: Freerouting narrows a wire at a tight pin exit (cp14 re-test: two AMP0M stubs of 0.1874 mm against the board minimum
+0.2 mm); a track narrower than the minimum gets the minimum (a few micrometres: the clearance it had stays far above the minimum).
+usage: python fix_via_drill.py board.kicad_pcb [minimum ring in mm, default 0.1] [minimum track width in mm, default 0.2]"""
 import re, sys
 
 def fix_text(text, minimum_ring=0.1):
@@ -25,10 +27,22 @@ def fix_text(text, minimum_ring=0.1):
     out.append(text[position:])
     return ''.join(out), changed
 
+def fix_track_width(text, minimum_width=0.2):
+    """returns (new text, number of tracks widened)"""
+    count = [0]
+    def widen(match):
+        if float(match.group(2)) < minimum_width - 1e-9:
+            count[0] += 1
+            return match.group(1) + f'{minimum_width:g}' + ')'
+        return match.group(0)
+    return re.sub(r'(\n\t\(segment\n\t\t\(start [^\n]*\n\t\t\(end [^\n]*\n\t\t\(width )([\d.]+)\)', widen, text), count[0]
+
 if __name__ == '__main__':
     path = sys.argv[1]
     minimum = float(sys.argv[2]) if len(sys.argv) > 2 else 0.1
+    minimum_width = float(sys.argv[3]) if len(sys.argv) > 3 else 0.2
     original = open(path, encoding='utf-8').read()
     fixed, count = fix_text(original, minimum)
-    if count: open(path, 'w', encoding='utf-8', newline='').write(fixed)
-    print('via drills fixed', count)
+    fixed, widened = fix_track_width(fixed, minimum_width)
+    if count or widened: open(path, 'w', encoding='utf-8', newline='').write(fixed)
+    print('via drills fixed', count, 'tracks widened', widened)
