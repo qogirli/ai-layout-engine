@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Helpers shared by the pipeline scripts: source this file. Needs $data (absolute data directory), $PY, $KICAD_PYTHON.
 
+publish_progress() {   # message: put this run's result folder on the data branch (only on Actions, where PUBLISH_BRANCH is set), so every stage can be read at once
+    [ -n "${PUBLISH_BRANCH:-}" ] || return 0
+    bash "$pipeline_dir/publish_results.sh" "$data" "$PUBLISH_BRANCH" "$1 (run ${GITHUB_RUN_ID:-local}, variant $variant)" "${progress_path:?}" > /dev/null 2>&1 || true
+}
+
 drc_summary() {   # drc.json: violation counts by type and the number of unconnected items
     $PY -c "import json,collections,sys; d=json.load(open(sys.argv[1],encoding='utf-8')); c=collections.Counter(v['type'] for v in d['violations']); print('violations', dict(c.most_common())); print('unconnected', len(d.get('unconnected_items',[])))" "$1"
 }

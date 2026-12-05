@@ -48,20 +48,11 @@ jobs:
       - uses: ./engine/.github/actions/setup
       - uses: ./engine/.github/actions/setup-routing
       - name: 铜皮 + 布线 + 检查（输出只写进私有仓库的文件）
+        env:
+          PUBLISH_BRANCH: ${{ inputs.data_ref }}
         run: bash engine/pipeline/route_variant.sh data "${{ matrix.variant }}" "${{ inputs.passes1 }}" "${{ inputs.passes2 }}"
       - name: 结果推回私有仓库
         if: always()
-        working-directory: data
         run: |
-          [ -d results/stage4 ] || { echo "no results"; exit 0; }
-          git config user.name "ai-layout-engine actions"
-          git config user.email "actions@users.noreply.github.com"
-          git add -f results/stage4
-          git commit -q -m "布线 方案 ${{ matrix.variant }}：GitHub Actions 运行 ${{ github.run_id }} 的结果" || exit 0
-          # the setup step copied the engine code over tracked files of the data checkout: not results, and they stop "pull --rebase"
-          git checkout -q -- .
-          for attempt in 1 2 3 4 5 6; do
-            git pull -q --rebase origin "${{ inputs.data_ref }}" && git push -q origin "HEAD:${{ inputs.data_ref }}" && exit 0
-            sleep $((attempt * 7))
-          done
-          exit 1
+          variant="${{ matrix.variant }}"; tag=${variant/:/_}
+          bash engine/pipeline/publish_results.sh data "${{ inputs.data_ref }}" "布线 方案 ${{ matrix.variant }}：GitHub Actions 运行 ${{ github.run_id }} 的结果" "results/stage4/variant_$tag"

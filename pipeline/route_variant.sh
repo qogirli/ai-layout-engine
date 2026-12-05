@@ -11,9 +11,9 @@ pipeline_dir=$(cd "$(dirname "$0")" && pwd)
 data=$(cd "$1" && pwd); variant=$2; tag=${variant/:/_}; passes1=${3:-15}; passes2=${4:-25}
 PY=${PY:-python3}; export KICAD_PYTHON=${KICAD_PYTHON:-$PY} PYTHONUTF8=1 PYTHONUNBUFFERED=1
 JAVA=${JAVA:-java}; FREEROUTING_JAR=${FREEROUTING_JAR:?set FREEROUTING_JAR}
-src=$data/results/stage3/CP15/variant_$tag; out=$data/results/stage4/variant_$tag; status=$out/status.txt
+src=$data/results/stage3/CP15/variant_$tag; out=$data/results/stage4/variant_$tag; status=$out/status.txt; progress_path=results/stage4/variant_$tag
 rm -rf "$out"; mkdir -p "$out"
-note() { echo "$1 $(date -u +%FT%TZ)" | tee -a "$status"; }
+note() { echo "$1 $(date -u +%FT%TZ)" | tee -a "$status"; publish_progress "$1"; }
 source "$pipeline_dir/common.sh"
 name=CP15_$tag; tname=${name}T          # T = with the pours
 cd "$data"

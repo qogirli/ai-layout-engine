@@ -12,7 +12,7 @@ data=$(cd "$1" && pwd); variant=$2
 resume=${RESUME_FROM:-}; case "$variant" in *:resume) resume=feedback; variant=${variant%:resume};; esac   # "10:3:resume" = variant 10:3 from the feedback step on
 tag=${variant/:/_}
 PY=${PY:-python3}; export KICAD_PYTHON=${KICAD_PYTHON:-$PY} PYTHONUTF8=1 PYTHONUNBUFFERED=1
-out=$data/results/stage3/CP15/variant_$tag; work=$out/trunk_first; status=$out/status.txt
+out=$data/results/stage3/CP15/variant_$tag; work=$out/trunk_first; status=$out/status.txt; progress_path=results/stage3/CP15/variant_$tag
 # resume (RESUME_FROM=feedback or a variant written "10:3:resume"): the trunk-first loop of this variant is already in the variant folder
 # (hv_trunks_final.json ...): skip the variant check and the loop, redo everything from the feedback step on (after a change in the full placement)
 if [ -n "$resume" ]; then
@@ -21,7 +21,7 @@ else
     rm -rf "$out"
 fi
 mkdir -p "$work"
-note() { echo "$1 $(date -u +%FT%TZ)" | tee -a "$status"; }
+note() { echo "$1 $(date -u +%FT%TZ)" | tee -a "$status"; prune; publish_progress "$1"; }
 # keep the private repository small: of the loop's boards (3 MB each) only the last one stays, the rest can be rebuilt from hv_place_<n>.json
 prune() {
     rm -f "$work"/*.kicad_prl "$work"/*.kicad_pro
