@@ -1,6 +1,7 @@
 """Import a Freerouting session into a fresh copy of the placement board.
 The locked via arrays of apply_trunks.py are written to the DSN as wiring and come back from the session as a second copy
-(KiCad DRC: holes_co_located, 27 in the cp14 test): after the import, vias at the same place on the same net are merged, the locked one stays."""
+(KiCad DRC: holes_co_located, 27 in the cp14 test): after the import, vias at the same place on the same net are merged, the locked one stays.
+Vias whose drill left less than the minimum annular ring (KiCad takes the drill from the net class) get the drill of their padstack back."""
 import sys,pcbnew as p
 src,ses,dst=sys.argv[1:];b=p.LoadBoard(src)
 if not p.ImportSpecctraSES(b,ses):raise RuntimeError('ImportSpecctraSES failed')
@@ -10,4 +11,8 @@ for via in sorted(vias,key=lambda v:not v.IsLocked()):   # locked first: it is t
     pos=via.GetPosition();key=(round(pos.x/1000),round(pos.y/1000),via.GetNetCode())   # 1 um grid
     if key in seen:b.Remove(via);removed+=1
     else:seen[key]=via
-p.SaveBoard(dst,b);print('session imported',dst,'duplicate vias removed',removed)
+p.SaveBoard(dst,b)
+import fix_via_drill   # a via keeps its padstack's drill (diameter / 2), not the drill of its net class
+text,fixed=fix_via_drill.fix_text(open(dst,encoding='utf-8').read())
+if fixed:open(dst,'w',encoding='utf-8',newline='').write(text)
+print('session imported',dst,'duplicate vias removed',removed,'via drills fixed',fixed)
