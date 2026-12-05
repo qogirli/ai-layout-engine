@@ -569,6 +569,21 @@ for group in GROUPS:
             up = m.new_bool_var('')
             m.add(a1 - a0 >= 0).only_enforce_if(up); m.add(a1 - a0 <= 0).only_enforce_if(up.Not())
             m.add(b1 - b0 >= 0).only_enforce_if(up); m.add(b1 - b0 <= 0).only_enforce_if(up.Not())
+    # lateral alignment of two facing pin rows (12-05, trunk-first evidence: CN1 sat 11 mm to the side of the IPM's U/V/W pins,
+    # so the fan-out between them had no room for the middle phase): corresponding pins are at most max_mm apart ALONG THE ROW
+    # (x if the first row runs along x, else y); the distance across (the channel between the rows) stays free
+    for row_a, row_b, max_mm in FLOORPLAN.get('pin_align', []):
+        if not all(known_pin(n) for n in row_a + row_b) or not any(n.split('.')[0] in refs or alias(*n.split('.', 1))[0] in refs for n in row_a + row_b): continue
+        (ax0, ay0), (ax1, ay1) = pin_of(row_a[0]), pin_of(row_a[-1])
+        spread_x = m.new_int_var(0, 40000, ''); spread_y = m.new_int_var(0, 40000, '')
+        m.add_abs_equality(spread_x, ax1 - ax0); m.add_abs_equality(spread_y, ay1 - ay0)
+        row_along_x = m.new_bool_var('')
+        m.add(spread_x >= spread_y).only_enforce_if(row_along_x); m.add(spread_x <= spread_y).only_enforce_if(row_along_x.Not())
+        for name_a, name_b in zip(row_a, row_b):
+            (ax, ay), (bx, by) = pin_of(name_a), pin_of(name_b)
+            offset_x = m.new_int_var(0, 40000, ''); offset_y = m.new_int_var(0, 40000, '')
+            m.add_abs_equality(offset_x, ax - bx); m.add_abs_equality(offset_y, ay - by)
+            m.add(offset_x <= q(max_mm)).only_enforce_if(row_along_x); m.add(offset_y <= q(max_mm)).only_enforce_if(row_along_x.Not())
     # direction: pin A at least margin closer (Manhattan) to the reference pin than pin B (choke input toward the input)
     for a_name, b_name, ref_name, margin in FLOORPLAN.get('closer', []):
         if not all(known_pin(n) for n in (a_name, b_name, ref_name)): continue

@@ -12,6 +12,14 @@ PY=${PY:-python3}; export KICAD_PYTHON=${KICAD_PYTHON:-$PY} PYTHONUTF8=1 PYTHONU
 out=$data/results/stage3/CP15/variant_$tag; work=$out/trunk_first; status=$out/status.txt
 rm -rf "$out"; mkdir -p "$work"
 note() { echo "$1 $(date -u +%FT%TZ)" | tee -a "$status"; }
+# keep the private repository small: of the loop's boards (3 MB each) only the last one stays, the rest can be rebuilt from hv_place_<n>.json
+prune() {
+    rm -f "$work"/*.kicad_prl "$work"/*.kicad_pro
+    local last; last=$(ls "$work"/hv_*.kicad_pcb 2>/dev/null | sed 's/.*hv_\([0-9]*\)\.kicad_pcb/\1/' | sort -n | tail -1)
+    for board in "$work"/hv_*.kicad_pcb; do [ -e "$board" ] && [ "$board" != "$work/hv_$last.kicad_pcb" ] && rm -f "$board"; done
+    return 0
+}
+trap prune EXIT
 
 build_candidate() {   # placement name floorplan  (Linux port of stage2_kicad/build_candidate.ps1)
     local placement=$1 name=$2 floorplan=$3 board=stage2_kicad/cand_$2.kicad_pcb
@@ -27,7 +35,7 @@ build_candidate() {   # placement name floorplan  (Linux port of stage2_kicad/bu
 
 note "start variant $variant"
 cd "$data/stage2_cpsat"
-PICK_VARIANT=$variant $PY pick_floorplan.py plan22_floorplan.json "$out/plan22b_floorplan.json" "${PICK_SECONDS:-30}" > "$out/pick.log" 2>&1
+PICK_VARIANT=$variant PICK_SKIP_SOLVE=${SKIP_PICK:-} $PY pick_floorplan.py plan22_floorplan.json "$out/plan22b_floorplan.json" "${PICK_SECONDS:-30}" > "$out/pick.log" 2>&1
 if [ ! -f "$out/plan22b_floorplan.json" ]; then note "variant infeasible"; exit 0; fi
 note "variant feasible"
 

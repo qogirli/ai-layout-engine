@@ -84,6 +84,9 @@ for it in range(ITERATIONS):
     conflicts, failed = tr.get('conflicts', []), tr.get('failed', {})
     lengths = {x['net']: (x.get('length_mm'), x.get('detour_ratio')) for x in tr['report'] if 'length_mm' in x}
     say(f'  trunks: conflicts {len(conflicts)}, failed {failed}, lengths {lengths}')
+    long_detours = {x['net']: (x['length_mm'], x['terminal_mst_mm'], x['detour_ratio']) for x in tr['report']
+                    if 'length_mm' in x and x.get('detour_ratio') and x['detour_ratio'] > 1.5 and x['length_mm'] - x['terminal_mst_mm'] > 5.0}
+    say(f'  detours over rule C12 (>1.5x and >5 mm extra; length, tree minimum, ratio): {long_detours}')
     if not conflicts and not failed:
         say('  all trunks route cleanly'); shutil.copy(trunks_path, os.path.join(work, 'hv_trunks_final.json'))
         shutil.copy(place_path, os.path.join(work, 'hv_place_final.json')); shutil.copy(fp_path, os.path.join(work, 'hv_floorplan_final.json'))

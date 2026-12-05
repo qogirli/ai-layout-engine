@@ -6,7 +6,8 @@ column (polygon), the heater zone Z2 shifts down by the same amount, the MCU zon
 For each variant Z1, Z2 and Z8 are solved alone (module_place, ONLY_ZONES); the first one where all three are feasible
 is written to out_floorplan.json.
 usage: <venv python> pick_floorplan.py base_floorplan.json out_floorplan.json [seconds]
-PICK_VARIANT=extension:halo (e.g. 8:3) tests only that variant (one GitHub Actions matrix job per variant)."""
+PICK_VARIANT=extension:halo (e.g. 8:3) tests only that variant (one GitHub Actions matrix job per variant);
+PICK_SKIP_SOLVE=1 (with PICK_VARIANT) writes that variant floorplan without solving (it is already known to be feasible)."""
 import sys, os, json, subprocess
 here = os.path.dirname(os.path.abspath(__file__))
 base_path, out_path = sys.argv[1], sys.argv[2]
@@ -31,6 +32,7 @@ for extension, halo in variants:
         f['_doc_input_enlargement'] = (f'pick_floorplan.py: input zone Z1 + {extension} mm down its left column, heater Z2 shifted '
                                        f'{extension} mm down, MCU Z8 gives the strip under the heater; escape halo {halo} mm around J7 / J6')
         trial = os.path.join(work, f'trial_{extension:g}_{halo:g}.json'); json.dump(f, open(trial, 'w'), indent=1)
+        if os.environ.get('PICK_SKIP_SOLVE'): json.dump(f, open(out_path, 'w'), indent=1); print('written without solving', extension, halo); sys.exit(0)
         result = trial.replace('.json', '_place.json')
         env = dict(os.environ, SEQUENTIAL='1', ONLY_ZONES='Z1_ACInput_EMI,Z2_Heater,Z8_MCU_Analog', PYTHONUTF8='1')
         r = subprocess.run([sys.executable, os.path.join(here, 'module_place.py'), trial, result, SECONDS], cwd=here, env=env,

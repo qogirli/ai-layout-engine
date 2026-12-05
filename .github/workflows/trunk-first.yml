@@ -9,6 +9,9 @@ on:
       data_ref:
         description: 私有数据仓库的分支
         default: master
+      skip_pick:
+        description: 填 1 则不做方案试解（这些方案已知可行，省 15 分钟）
+        default: ""
       pick_seconds:
         description: 方案试解每个分区的求解秒数（Z8 有 68 件，实际按件数放大到约 2.3 倍；4 核机器上 300 才解得出）
         default: "300"
@@ -54,6 +57,7 @@ jobs:
 
       - name: 运行（求解输出只写进私有仓库的日志文件）
         env:
+          SKIP_PICK: ${{ inputs.skip_pick }}
           PICK_SECONDS: ${{ inputs.pick_seconds }}
           LOOP_SECONDS: ${{ inputs.loop_seconds }}
           PLACE_SECONDS: ${{ inputs.place_seconds }}
