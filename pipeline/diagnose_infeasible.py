@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Why is a zone's full placement infeasible?  Deletion filters over (1) the zone's parts and (2) rule families.
 
-Every solve is module_place.py on ONE zone alone (SEQUENTIAL, ONLY_ZONES, FEASIBILITY_ONLY: no objective, so the
-solver stops at the first solution and an infeasible model is proven in about a second).
+Every solve is module_place.py on ONE zone (SEQUENTIAL, ONLY_ZONES = the barrier parts first, then the zone; FEASIBILITY_ONLY: no
+objective, so the solver stops at the first solution and an infeasible model is proven in about a second).
 
   1. the zone's parts (fixed terminals + flexible parts) are removed one by one; a part stays removed when the rest is
      still infeasible.  What is left is a minimal infeasible set of parts.
@@ -23,6 +23,9 @@ out = os.environ.get('DIAG_OUT') or f'{data}/results/diagnose/infeasible_{tag}'
 shutil.rmtree(out, ignore_errors=True); os.makedirs(out)
 shutil.copy(f'{src}/trunk_first/hv_place_final.json', out)
 base = json.load(open(f'{src}/plan23_floorplan.json')); base['fixed_from'] = 'hv_place_final.json'
+# the barrier parts (T3 stands across the lower edge of Z5 ...) are placed first in every solve, like in the full placement: a zone checked
+# without them looked feasible in run 9 (pre-check and diagnosis) and then had no solution next to the real T3
+barrier_refs = sorted({r for seg in base.get('isolation', {}).get('segments', []) for r in seg['refs']})
 py = os.environ.get('PY', sys.executable)
 summary = open(f'{out}/summary.txt', 'w', encoding='utf-8')
 counter = [0]
@@ -52,8 +55,8 @@ def solve(zone, parts, off=(), name=None):
     counter[0] += 1
     name = f'{counter[0]:03d}_{name or "solve"}'
     f = json.loads(json.dumps(base))
-    if parts is not None: f['only_parts'] = list(parts)
-    env = dict(os.environ, SEQUENTIAL='1', ONLY_ZONES=zone, FEASIBILITY_ONLY='1', SHOW_MEMBERS='1', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
+    if parts is not None: f['only_parts'] = list(parts) + barrier_refs
+    env = dict(os.environ, SEQUENTIAL='1', ONLY_ZONES=f'Barrier_Straddle,{zone}', FEASIBILITY_ONLY='1', SHOW_MEMBERS='1', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
     debug_off = []
     for fam, change, switch in FAMILIES:
         if fam not in off: continue
@@ -67,9 +70,9 @@ def solve(zone, parts, off=(), name=None):
     log = run.stdout + run.stderr
     open(f'{out}/{name}.log', 'w', encoding='utf-8').write(log)
     os.remove(f'{out}/{name}_result.json') if os.path.exists(f'{out}/{name}_result.json') else None
-    status = re.search(r' parts +\d+ loops +\d+ decaps +\d+ (\w+) ', log)
-    members = re.search(r'MEMBERS (\{.*\})', log)
-    return (status.group(1) if status else ('EMPTY' if 'Traceback' not in log else 'CRASH')), (json.loads(members.group(1)) if members else None), name
+    status = re.findall(r' parts +\d+ loops +\d+ decaps +\d+ (\w+) ', log)   # the last one: the barrier group comes first
+    members = re.findall(r'MEMBERS (\{.*\})', log)
+    return (status[-1] if status else ('EMPTY' if 'Traceback' not in log else 'CRASH')), (json.loads(members[-1]) if members else None), name
 
 for zone in zones:
     say(f'==================== {zone}')

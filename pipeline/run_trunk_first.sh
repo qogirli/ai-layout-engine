@@ -65,11 +65,14 @@ cd "$data/stage2_cpsat"
 #     on the finished board then goes around the real parts
 CHECK_ZONES=${CHECK_ZONES:-Z1_ACInput_EMI,Z3_Rectifier_Bus,Z4_IPM_Motor,Z2_Heater,Z5_FlybackPrimary}   # the zones the pour corridors run through; Z5 takes T2 (zone_override)
 export KEEPOUT_PENALTY=${KEEPOUT_PENALTY:-30000}
+# the barrier parts go first, with their real objective (T3 stands across the lower edge of Z5 and takes about a quarter of it: the run-9 pre-check
+# without T3 said "room" for Z5 and the full placement then found no solution there)
+PRECHECK_ZONES=Barrier_Straddle,$CHECK_ZONES
 failed_zones_of() { $PY -c "import json,sys; print(','.join(z for z in json.load(open(sys.argv[1])).get('failed_zones', []) if '#' not in z))" "$1" 2>/dev/null; }
-SEQUENTIAL=1 FEASIBILITY_ONLY=1 KEEPOUT_PENALTY=0 ONLY_ZONES=$CHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck_hard.json" "${PRECHECK_SECONDS:-45}" > "$out/precheck_hard.log" 2>&1
+SEQUENTIAL=1 FEASIBILITY_ONLY=1 KEEPOUT_PENALTY=0 ONLY_ZONES=$PRECHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck_hard.json" "${PRECHECK_SECONDS:-45}" > "$out/precheck_hard.log" 2>&1
 hard_failed=$(failed_zones_of "$out/precheck_hard.json"); [ -f "$out/precheck_hard.json" ] || hard_failed=$CHECK_ZONES
 if [ -n "$hard_failed" ]; then note "pre-check with hard pour corridors: no solution for $hard_failed"; else note "pre-check with hard pour corridors: every zone has room"; fi
-SEQUENTIAL=1 FEASIBILITY_ONLY=1 ONLY_ZONES=$CHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck.json" "${PRECHECK_SECONDS:-45}" > "$out/precheck.log" 2>&1
+SEQUENTIAL=1 FEASIBILITY_ONLY=1 ONLY_ZONES=$PRECHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck.json" "${PRECHECK_SECONDS:-45}" > "$out/precheck.log" 2>&1
 failed=$(failed_zones_of "$out/precheck.json"); [ -f "$out/precheck.json" ] || failed=$CHECK_ZONES
 if [ -n "$failed" ]; then
     note "pre-check with soft pour corridors: no solution for $failed"
@@ -78,7 +81,7 @@ if [ -n "$failed" ]; then
     # second chance (12-05, 8:4 and 10:2: Z1 needed holes + clearance + inset): no zone-edge inset in the zones that failed -- it is only a reserve
     # for neighbours placed later, the clearance to every part already placed or fixed stays; nothing else is relaxed
     export INSET_OFF_ZONES=$failed
-    SEQUENTIAL=1 FEASIBILITY_ONLY=1 ONLY_ZONES=$CHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck_inset.json" "${PRECHECK_SECONDS:-45}" > "$out/precheck_inset.log" 2>&1
+    SEQUENTIAL=1 FEASIBILITY_ONLY=1 ONLY_ZONES=$PRECHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck_inset.json" "${PRECHECK_SECONDS:-45}" > "$out/precheck_inset.log" 2>&1
     failed_again=$(failed_zones_of "$out/precheck_inset.json"); [ -f "$out/precheck_inset.json" ] || failed_again=$failed
     if [ -n "$failed_again" ]; then
         note "pre-check with the zone-edge inset off for $failed: still no solution for $failed_again"; exit 0

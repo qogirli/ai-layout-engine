@@ -23,6 +23,8 @@ sys.argv = ['x', os.path.join(here, '../stage2_kicad/cand_O_original.kicad_pcb')
 exec(open(os.path.join(here, 'cpsat_two_stage_place.py'), encoding='utf-8').read().split('# ---------------- Stage A')[0])
 
 FLOORPLAN = json.load(open(floorplan_path))
+# FLOORPLAN_PATCH (experiments): a JSON object whose keys replace those of the floorplan, e.g. {"zone_override": {}} to take T2 out of Z5
+if os.environ.get('FLOORPLAN_PATCH'): FLOORPLAN.update(json.loads(os.environ['FLOORPLAN_PATCH']))
 # zone_override {ref: zone}: a part whose home zone has no room is placed with another zone of the same voltage domain
 # (run 6, diagnose_infeasible: T2 [THT 19.8 x 10.7 mm] has no place left in Z2 beside the fixed T1 / RL1 / R89 / R53)
 for ref_, zone_ in FLOORPLAN.get('zone_override', {}).items():
@@ -760,13 +762,16 @@ for group in GROUPS:
     terms.append(BOTTOM_PENALTY * sum(V[r]['top'].Not() for r in refs if len(V[r]['opts']) > 4))
     terms.append(BORROW_PENALTY * sum(flag for r in refs for flag, g in V[r]['inzone'] if g not in V[r]['own']))
     if soft_violations: terms.append(KEEPOUT_PENALTY * sum(v for _, _, v in soft_violations))
-    if not os.environ.get('FEASIBILITY_ONLY'): m.minimize(sum(terms))
+    # a feasibility run drops the objective (first solution only), except for the barrier parts: they solve in a second and the parts of
+    # the other zones are placed around their real position (T3 takes a quarter of Z5; a pre-check without it said "room" 12-05)
+    feasibility_only = bool(os.environ.get('FEASIBILITY_ONLY')) and group != [BZ]
+    if not feasibility_only: m.minimize(sum(terms))
     elif soft_violations: m.minimize(KEEPOUT_PENALTY * sum(v for _, _, v in soft_violations))   # feasibility run: fewest given-up corridors
     solver = cp_model.CpSolver(); solver.parameters.max_time_in_seconds = SECONDS * max(1.0, len(refs) / 30); solver.parameters.num_workers = os.cpu_count() or 8
     if os.environ.get('HINT_FIX'): solver.parameters.fix_variables_to_their_hinted_value = True   # test: is the hint feasible in this model?
     if os.environ.get('LADDER_CORE'): solver.parameters.num_workers = 1
     status = solver.solve(m)
-    if status == cp_model.UNKNOWN and not os.environ.get('FEASIBILITY_ONLY') and RESCUE_SECONDS > 0:
+    if status == cp_model.UNKNOWN and not feasibility_only and RESCUE_SECONDS > 0:
         # no first solution within the limit (12-05: Z5 of 10:3 and 8:3, 44 parts, UNKNOWN after 176 s although the zone alone is feasible in seconds
         # without the objective): find any legal placement without the objective, then improve it from there. Nothing is relaxed.
         try:
