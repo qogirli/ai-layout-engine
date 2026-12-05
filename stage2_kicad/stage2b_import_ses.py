@@ -1,5 +1,13 @@
-"""Import a Freerouting session into a fresh copy of the placement board."""
+"""Import a Freerouting session into a fresh copy of the placement board.
+The locked via arrays of apply_trunks.py are written to the DSN as wiring and come back from the session as a second copy
+(KiCad DRC: holes_co_located, 27 in the cp14 test): after the import, vias at the same place on the same net are merged, the locked one stays."""
 import sys,pcbnew as p
 src,ses,dst=sys.argv[1:];b=p.LoadBoard(src)
 if not p.ImportSpecctraSES(b,ses):raise RuntimeError('ImportSpecctraSES failed')
-p.SaveBoard(dst,b);print('session imported',dst)
+seen={};removed=0
+vias=[t for t in b.GetTracks() if t.Type()==p.PCB_VIA_T]
+for via in sorted(vias,key=lambda v:not v.IsLocked()):   # locked first: it is the one that stays
+    pos=via.GetPosition();key=(round(pos.x/1000),round(pos.y/1000),via.GetNetCode())   # 1 um grid
+    if key in seen:b.Remove(via);removed+=1
+    else:seen[key]=via
+p.SaveBoard(dst,b);print('session imported',dst,'duplicate vias removed',removed)

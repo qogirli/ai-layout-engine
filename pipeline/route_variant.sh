@@ -61,6 +61,8 @@ route() {   # dsn ses passes [ignored classes]
 }
 work=stage2_kicad/work/$tname; board=stage2_kicad/cand_$tname.kicad_pcb
 $KICAD_PYTHON stage2_kicad/stage2c_dsn.py "$board" "$work/full.dsn" > "$out/dsn_pass1.log" 2>&1
+cp "$work/full.dsn" "$out/full.dsn"
+note "DSN: $(grep -c '(plane' "$work/full.dsn") plane entries, $(grep -c '(use_layer' "$work/full.dsn") use_layer entries"
 $PY stage2_kicad/two_pass_dsn.py critical "$work/full.dsn" "$work/pass1.dsn" >> "$out/dsn_pass1.log" 2>&1
 if ! route "$work/pass1.dsn" "$work/pass1.ses" "$passes1" "$(tr -d '\r\n' < "$work/pass1.dsn.later_classes")"; then note "Freerouting pass 1 wrote no session"; cp "$work"/*.log "$out/" 2>/dev/null; exit 0; fi
 $KICAD_PYTHON stage2_kicad/stage2b_import_ses.py "$board" "$work/pass1.ses" "stage2_kicad/${tname}_pass1.kicad_pcb" > "$out/import_pass1.log" 2>&1

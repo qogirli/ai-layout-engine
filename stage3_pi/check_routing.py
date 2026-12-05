@@ -121,7 +121,13 @@ for net in TRUNK_NETS:
     sizes = collections.Counter(root_of(i) for i in range(len(locked)))
     for r, size in sizes.items():
         if size != ARRAY_VIAS: array_problems.append(dict(net=net, x=round(locked[r]['x'], 2), y=round(locked[r]['y'], 2), vias=size))
-summary = dict(nets_measured=nets_done, connections=len(connections), pads_joined_only_by_zones_or_untouched=unjudged,
+# R2: mains / bus / PE copper only on the outer layers (tracks of these classes on In1 / In2)
+OUTER_ONLY_NETS = {'AC_L', '$2N4377', 'AC_N', 'PL', 'PN', 'PL1', 'HEAT_L', 'HEAT_N', 'PE', 'VBUS1', 'U', 'V', 'W', '$2N4276', '$2N4299'}
+r2 = collections.defaultdict(float)
+for s in segments:
+    if s['net'] in OUTER_ONLY_NETS and not s['layer'].startswith(('F.', 'B.')): r2[(s['net'], s['layer'])] += math.dist(s['a'], s['b'])
+r2_rows = [dict(net=n, layer=l, length_mm=round(v, 1)) for (n, l), v in sorted(r2.items())]
+summary = dict(nets_measured=nets_done, connections=len(connections), pads_joined_only_by_zones_or_untouched=unjudged, r2_inner_layer_tracks=r2_rows,
                c12_violations=len(violations['c12']), c13_signal_violations=len(violations['c13']), trunk_array_problems=len(array_problems),
                trunk_branch_vias={n: c for n, c in sorted(branch_vias.items()) if c}, skipped_zone_nets=sorted(skip & set(by_net)))
 json.dump(dict(summary=summary, violations=violations, array_problems=array_problems, connections=connections), open(out_path, 'w'), indent=1)

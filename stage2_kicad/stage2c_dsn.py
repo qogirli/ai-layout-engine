@@ -3,7 +3,7 @@ KiCad's exporter writes one clearance per class; Freerouting also reads
 (class_class (classes A B) (rule (clearance X))) in the network section, which is how the
 stage-1 clearance matrix (written by stage2c_rules.py) reaches the router.
 usage: <KiCad python> stage2c_dsn.py board.kicad_pcb out.dsn"""
-import sys, json, re
+import sys, os, json, re
 from pathlib import Path
 import pcbnew
 
@@ -39,5 +39,29 @@ for a, b, value in matrix['pairs']:
 wiring = text.index('\n  (wiring')
 network_end = text.rindex(')', 0, wiring)
 text = text[:network_end] + '\n'.join(rules) + '\n  ' + text[network_end:]
+# rule R2 (engineering rule, 12-05): mains, bus and PE copper only on the outer layers. The cp14 routing test let Freerouting lay 7 mm of PN on
+# In2 (and short it to a via): the class may only use F.Cu / B.Cu -- Specctra (circuit (use_layer ...)); check_routing.py reports any violation
+OUTER_ONLY = [c for c in os.environ.get('OUTER_ONLY_CLASSES', 'Mains,ProtectiveEarth,DirectCurrentBus').split(',') if c]
+def matching_paren(s, start):
+    depth = 0
+    for index in range(start, len(s)):
+        if s[index] == '(': depth += 1
+        elif s[index] == ')':
+            depth -= 1
+            if depth == 0: return index
+    raise ValueError('unbalanced parentheses')
+restricted = []
+for name in OUTER_ONLY:
+    match = re.search(r'\(class\s+"?' + re.escape(name) + r'"?[\s\n]', text)
+    if not match: continue
+    block_end = matching_paren(text, match.start())
+    block = text[match.start():block_end + 1]
+    if '(use_layer' in block: continue
+    circuit = block.find('(circuit')
+    if circuit < 0:
+        head_end = block.index('(', 1); new_block = block[:head_end] + '(circuit (use_layer F.Cu B.Cu))\n      ' + block[head_end:]
+    else:
+        new_block = block[:circuit + len('(circuit')] + '\n        (use_layer F.Cu B.Cu)' + block[circuit + len('(circuit'):]
+    text = text[:match.start()] + new_block + text[block_end + 1:]; restricted.append(name)
 dsn_path.write_text(text, encoding='utf-8')
-print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped)
+print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', restricted)
