@@ -11,7 +11,7 @@ solver stops at the first solution and an infeasible model is proven in about a 
 
 usage: diagnose_infeasible.py DATA_DIR VARIANT ZONE[,ZONE...] [seconds per solve]
 needs  DATA_DIR/results/stage3/CP15/variant_<tag>/plan23_floorplan.json  and  .../trunk_first/hv_place_final.json
-output DATA_DIR/results/diagnose/infeasible_<tag>/summary.txt (+ the floorplan and log of every solve)
+output DATA_DIR/results/diagnose/infeasible_<tag>/summary.txt (+ the floorplan and log of every solve), or DIAG_OUT/ if that is set
 """
 import json, os, re, shutil, subprocess, sys
 
@@ -19,7 +19,7 @@ data, variant, zones = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3].sp
 seconds = sys.argv[4] if len(sys.argv) > 4 else '10'
 tag = variant.replace(':', '_')
 src = f'{data}/results/stage3/CP15/variant_{tag}'
-out = f'{data}/results/diagnose/infeasible_{tag}'
+out = os.environ.get('DIAG_OUT') or f'{data}/results/diagnose/infeasible_{tag}'
 shutil.rmtree(out, ignore_errors=True); os.makedirs(out)
 shutil.copy(f'{src}/trunk_first/hv_place_final.json', out)
 base = json.load(open(f'{src}/plan23_floorplan.json')); base['fixed_from'] = 'hv_place_final.json'

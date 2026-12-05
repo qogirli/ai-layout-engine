@@ -117,6 +117,9 @@ VA = spec['via_array']
 pads_by_name = collections.defaultdict(list)
 for p in pads: pads_by_name[f"{p['ref']}.{p['pad']}"].append(p)
 TERMINAL_PARTS = {name.split('.')[0] for t in spec['trunks'] for name in t['terminals']}
+# parts whose position is final: the terminals, the big parts placed with them ('hv_first_extra') and, in the full-board run, everything the
+# feedback floorplan fixed; their pads are hard obstacles (12-05: T2 does not fit around the terminals if it is placed afterwards)
+HARD_PARTS = TERMINAL_PARTS | set(floorplan.get('hv_first_extra', [])) | set(floorplan.get('fixed_parts', []))
 MARGIN = CELL / 2          # raster distances are cell-centre based: keep half a cell extra
 
 def ipc_width_mm(amps, rise=20.0, oz=1.0):
@@ -138,8 +141,8 @@ def pad_raster(g):
         c = g.centroid; i, j = to_cell(c.x, c.y); a = np.zeros((i1 - i0, j1 - j0), bool); a[min(max(i - i0, 0), i1 - i0 - 1), min(max(j - j0, 0), j1 - j0 - 1)] = True
     return (i0, i1, j0, j1, a)
 if os.environ.get('TRUNK_TERMINALS_ONLY'):   # trunk-first loop: only the high-current parts are placed, ignore the rest
-    pads = [p for p in pads if p['ref'] in TERMINAL_PARTS]
-for p in pads: p['raster'] = pad_raster(p['geom']); p['hard'] = p['ref'] in TERMINAL_PARTS
+    pads = [p for p in pads if p['ref'] in HARD_PARTS]
+for p in pads: p['raster'] = pad_raster(p['geom']); p['hard'] = p['ref'] in HARD_PARTS
 def compose(sel):
     m = np.zeros((NY, NX), dtype=bool)
     for p in sel:

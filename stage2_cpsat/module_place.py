@@ -56,6 +56,30 @@ if FLOORPLAN.get('fixed_parts'):
     FIXED_PARTS = {r: source[r] for r in FLOORPLAN['fixed_parts'] if r in source}
 TRUNK_KEEPOUTS = {layer: [tuple(q(v) for v in rect) for rect in rects] for layer, rects in FLOORPLAN.get('trunk_keepouts', {}).items()}
 KEEPOUT_EXEMPT = set(FLOORPLAN.get('fixed_parts', [])) | set(FLOORPLAN.get('keepout_exempt', []))
+# net-aware corridors (12-05, diagnose_infeasible: a part with a pad on a trunk net could not stand on that net's own corridor, so
+# R93 / R94 ... had no place): 'trunk_keepouts_by_net' = {layer: {net: [rect]}}; a part may overlap the corridors of the trunk nets that
+# its own pads are on and must leave the corridors of all other nets
+TRUNK_KEEPOUTS_BY_NET = {layer: {net: [tuple(q(v) for v in rect) for rect in rects] for net, rects in per_net.items()}
+                         for layer, per_net in FLOORPLAN.get('trunk_keepouts_by_net', {}).items()}
+def union_rects(rects):
+    """disjoint axis-aligned rectangles covering the union of the given ones (sweep over x slabs; no shapely needed here)"""
+    rects = [r for r in rects if r[2] > r[0] and r[3] > r[1]]
+    if not rects: return []
+    xs = sorted({x for r in rects for x in (r[0], r[2])})
+    out, open_runs = [], {}
+    for x0, x1 in zip(xs, xs[1:]):
+        merged = []
+        for y0, y1 in sorted((r[1], r[3]) for r in rects if r[0] <= x0 and r[2] >= x1):
+            if merged and y0 <= merged[-1][1]: merged[-1][1] = max(merged[-1][1], y1)
+            else: merged.append([y0, y1])
+        spans = {(y0, y1) for y0, y1 in merged}
+        for span in list(open_runs):
+            if span not in spans:
+                out.append((open_runs.pop(span), span[0], x0, span[1]))
+        for span in spans:
+            open_runs.setdefault(span, x0)
+    for span, start in open_runs.items(): out.append((start, span[0], xs[-1], span[1]))
+    return out
 # zones of one voltage domain are solved together and may lend free space to each other (zone = union of rectangles,
 # i.e. a rectilinear polygon); different domains never share space
 GROUPS = [[BZ], ['Z5_FlybackPrimary', 'Z3_Rectifier_Bus', 'Z4_IPM_Motor', 'Z2_Heater', 'Z1_ACInput_EMI'],
@@ -457,18 +481,26 @@ for group in GROUPS:
                 if o_ == r or o_ in same_group or V[o_][A] is None or isinstance(V[o_][A], list): continue
                 HX.append(V[o_][A]); HY.append(V[o_][B_])
             m.add_no_overlap_2d(HX, HY)
-    if TRUNK_KEEPOUTS:
+    if TRUNK_KEEPOUTS or TRUNK_KEEPOUTS_BY_NET:
         for layer, (A, B_) in (('F.Cu', ('ix', 'iy')), ('B.Cu', ('bx', 'by'))):
-            rects = [k_ for k_ in TRUNK_KEEPOUTS.get(layer, []) if k_[0] < zx1 and k_[2] > zx0 and k_[1] < zy1 and k_[3] > zy0]
-            if not rects: continue
-            KX, KY = [], []
+            per_net = TRUNK_KEEPOUTS_BY_NET.get(layer) or {'*': TRUNK_KEEPOUTS.get(layer, [])}   # old floorplans: one net-agnostic union
+            per_net = {n: [k_ for k_ in rs if k_[0] < zx1 and k_[2] > zx0 and k_[1] < zy1 and k_[3] > zy0] for n, rs in per_net.items()}
+            per_net = {n: rs for n, rs in per_net.items() if rs}
+            if not per_net: continue
+            may_overlap_of = collections.defaultdict(list)   # trunk nets a part may stand on (its own) -> those parts
             for r in refs:
                 if r in KEEPOUT_EXEMPT or r.startswith('BLOCK_') or V[r][A] is None: continue
-                if isinstance(V[r][A], list): KX += V[r][A]; KY += V[r][B_]
-                else: KX.append(V[r][A]); KY.append(V[r][B_])
-            for k_, (a0, b0, a1, b1) in enumerate(rects):
-                KX.append(m.new_fixed_size_interval_var(a0, a1 - a0, f'ko{layer}{k_}x')); KY.append(m.new_fixed_size_interval_var(b0, b1 - b0, f'ko{layer}{k_}y'))
-            m.add_no_overlap_2d(KX, KY)
+                may_overlap_of[frozenset(n for n in part_nets(r) if n in per_net)].append(r)
+            for may_overlap, members in may_overlap_of.items():
+                blocked = union_rects([k_ for n, rs in per_net.items() if n not in may_overlap for k_ in rs])
+                if not blocked: continue
+                KX, KY = [], []
+                for r in members:
+                    if isinstance(V[r][A], list): KX += V[r][A]; KY += V[r][B_]
+                    else: KX.append(V[r][A]); KY.append(V[r][B_])
+                for k_, (a0, b0, a1, b1) in enumerate(blocked):
+                    KX.append(m.new_fixed_size_interval_var(a0, a1 - a0, f'ko{layer}{k_}x')); KY.append(m.new_fixed_size_interval_var(b0, b1 - b0, f'ko{layer}{k_}y'))
+                m.add_no_overlap_2d(KX, KY)
     if any(comps[r].get('low_profile_under') for r in refs): m.add_no_overlap_2d(TX, TY)
     def separate(a_box, b_box, gap, escape=()):
         l = [m.new_bool_var('') for _ in range(4)]
@@ -718,6 +750,7 @@ for group in GROUPS:
         print('    joint solve failed: keeping the hint', flush=True); use_hint = True
     else:
         for g in group: result[g] = None
+        if os.environ.get('STOP_ON_FAIL'): break   # the plan is lost already: do not spend the other zones' solve time
         continue
     if use_hint: overshoot = hint_rows
     broken = [(a, b, mx, d) for a, b, mx, d in overshoot if mx and d > mx + 0.05]

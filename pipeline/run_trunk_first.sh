@@ -7,6 +7,7 @@
 # Everything the solvers print goes to log files inside DATA_DIR: Action logs of a public repository are public, so only
 # stage names and times are printed here.
 set -u
+pipeline_dir=$(cd "$(dirname "$0")" && pwd)
 data=$(cd "$1" && pwd); variant=$2; tag=${variant/:/_}
 PY=${PY:-python3}; export KICAD_PYTHON=${KICAD_PYTHON:-$PY} PYTHONUTF8=1 PYTHONUNBUFFERED=1
 out=$data/results/stage3/CP15/variant_$tag; work=$out/trunk_first; status=$out/status.txt
@@ -47,7 +48,21 @@ if [ ! -f "$work/hv_trunks_final.json" ]; then note "pours still clash: no full 
 $PY trunk_feedback.py "$work/hv_trunks_final.json" "$out/plan22b_floorplan.json" "$work/hv_place_final.json" "$out/plan23_floorplan.json" > "$out/feedback.log" 2>&1
 if [ ! -f "$out/plan23_floorplan.json" ]; then note "trunk feedback failed (see feedback.log)"; exit 0; fi
 cd "$data/stage2_cpsat"
-SEQUENTIAL=1 $PY module_place.py "$out/plan23_floorplan.json" "$out/plan23_sequential.json" "${PLACE_SECONDS:-150}" > "$out/plan23_sequential.log" 2>&1
+# pre-check (seconds): can every high-voltage zone take its remaining parts around the fixed terminals and the pour corridors?
+# Without an objective the solver stops at the first solution, so a zone that cannot be done is known at once instead of after the
+# 45 minutes the full placement takes; for those zones the deletion filter (diagnose_infeasible.py) says which parts and rules are the cause.
+CHECK_ZONES=${CHECK_ZONES:-Z1_ACInput_EMI,Z2_Heater}   # the two zones that were infeasible in run 4 (the others solved)
+SEQUENTIAL=1 FEASIBILITY_ONLY=1 ONLY_ZONES=$CHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck.json" "${PRECHECK_SECONDS:-30}" > "$out/precheck.log" 2>&1
+failed=$($PY -c "import json,sys; print(','.join(z for z in json.load(open(sys.argv[1])).get('failed_zones', []) if '#' not in z))" "$out/precheck.json" 2>/dev/null)
+if [ -z "$failed" ] && [ ! -f "$out/precheck.json" ]; then failed=$CHECK_ZONES; fi
+if [ -n "$failed" ]; then
+    note "pre-check: no solution for $failed"
+    DIAG_OUT=$out/infeasible $PY "$pipeline_dir/diagnose_infeasible.py" "$data" "$variant" "$failed" 10 > "$out/diagnose.log" 2>&1
+    note "pre-check diagnosis written (infeasible/summary.txt)"
+    exit 0
+fi
+note "pre-check passed"
+STOP_ON_FAIL=1 SEQUENTIAL=1 $PY module_place.py "$out/plan23_floorplan.json" "$out/plan23_sequential.json" "${PLACE_SECONDS:-150}" > "$out/plan23_sequential.log" 2>&1
 note "full placement finished"
 if ! $PY -c "import json,sys; sys.exit(0 if not json.load(open(sys.argv[1])).get('failed_zones') else 1)" "$out/plan23_sequential.json" 2>/dev/null; then
     note "full placement infeasible"; exit 0

@@ -21,6 +21,10 @@ KICAD_PYTHON = os.environ.get('KICAD_PYTHON') or os.path.join(os.environ.get('LO
 os.makedirs(work, exist_ok=True)
 spec = json.load(open(os.path.join(root, 'rules/power_trunks.json'), encoding='utf-8'))
 terminal_parts = sorted({n.split('.')[0] for t in spec['trunks'] for n in t['terminals']})
+base_early = json.load(open(base_path))
+# big parts that are not trunk terminals but must be placed with them, or they find no free area later (T2, 12-05)
+extra_parts = sorted(set(base_early.get('hv_first_extra', [])) - set(terminal_parts))
+placed_parts = terminal_parts + extra_parts
 trunk_nets = {t['net'] for t in spec['trunks']}
 HV_ZONES = 'Z1_ACInput_EMI,Z3_Rectifier_Bus,Z4_IPM_Motor,Z2_Heater'
 base = json.load(open(base_path))
@@ -35,7 +39,7 @@ def pads_of(board_path):
     for fp in find(tree, 'footprint'):
         at = find(fp, 'at')[0]; fx, fy = float(at[1]), float(at[2]); rot = float(at[3]) if len(at) > 3 else 0.0
         ref = next((p[2] for p in find(fp, 'property') if p[1] == 'Reference'), '?')
-        if ref not in terminal_parts: continue
+        if ref not in placed_parts: continue
         a = math.radians(rot)
         for pd in find(fp, 'pad'):
             n = find(pd, 'net'); net = n[0][-1] if n else ''
@@ -58,7 +62,7 @@ for a, b, mm in base.get('spacing', []): spacing[tuple(sorted((a, b)))] = mm
 for it in range(ITERATIONS):
     fp_path = os.path.join(work, f'hv_floorplan_{it}.json'); place_path = os.path.join(work, f'hv_place_{it}.json')
     board_path = os.path.join(work, f'hv_{it}.kicad_pcb'); trunks_path = os.path.join(work, f'hv_trunks_{it}.json')
-    plan = dict(base); plan['only_parts'] = terminal_parts; plan['spacing'] = [[a, b, mm] for (a, b), mm in sorted(spacing.items())]
+    plan = dict(base); plan['only_parts'] = placed_parts; plan['spacing'] = [[a, b, mm] for (a, b), mm in sorted(spacing.items())]
     json.dump(plan, open(fp_path, 'w'), indent=1)
     env = dict(os.environ, SEQUENTIAL='1', ONLY_ZONES=HV_ZONES, PYTHONUTF8='1')
     r = subprocess.run([sys.executable, os.path.join(root, 'stage2_cpsat/module_place.py'), os.path.abspath(fp_path), os.path.abspath(place_path), SECONDS],
