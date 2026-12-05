@@ -75,6 +75,7 @@ jobs:
         if: always()
         working-directory: data
         run: |
+          [ -d results/stage3/CP15 ] || { echo "no results"; exit 0; }
           git config user.name "ai-layout-engine actions"
           git config user.email "actions@users.noreply.github.com"
           git add -f results/stage3/CP15
