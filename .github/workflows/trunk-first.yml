@@ -5,16 +5,19 @@ on:
     inputs:
       variants:
         description: 输入区方案列表（下扩 mm:J7/J6 出线环 mm），JSON 数组
-        default: '["5:4","5:3","5:2","8:4","8:3","8:2","10:4","10:3","10:2"]'
+        default: '["8:3","8:2","10:3","10:2"]'
       data_ref:
         description: 私有数据仓库的分支
         default: master
+      pick_seconds:
+        description: 方案试解每个分区的求解秒数（Z8 有 68 件，实际按件数放大到约 2.3 倍；4 核机器上 300 才解得出）
+        default: "300"
       loop_seconds:
         description: 先铜皮循环里每个分区的求解秒数
         default: "60"
       place_seconds:
         description: 全板布局每个分区的求解秒数
-        default: "150"
+        default: "300"
 
 permissions:
   contents: read
@@ -51,6 +54,7 @@ jobs:
 
       - name: 运行（求解输出只写进私有仓库的日志文件）
         env:
+          PICK_SECONDS: ${{ inputs.pick_seconds }}
           LOOP_SECONDS: ${{ inputs.loop_seconds }}
           PLACE_SECONDS: ${{ inputs.place_seconds }}
         run: bash engine/pipeline/run_trunk_first.sh data "${{ matrix.variant }}"
