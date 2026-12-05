@@ -14,7 +14,7 @@ runs:
       shell: bash
       run: |
         /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/venv"
-        "$RUNNER_TEMP/venv/bin/pip" install -q ortools shapely scipy numpy pillow cairosvg
+        "$RUNNER_TEMP/venv/bin/pip" install -q ortools shapely scipy numpy pillow cairosvg matplotlib
         "$RUNNER_TEMP/venv/bin/python" -c "import pcbnew, ortools, shapely, scipy, os; print('pcbnew', pcbnew.Version(), 'cpus', os.cpu_count())"
         echo "PY=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
     - name: 引擎代码覆盖到数据目录
