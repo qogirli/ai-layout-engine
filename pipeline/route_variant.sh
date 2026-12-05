@@ -17,7 +17,9 @@ note() { echo "$1 $(date -u +%FT%TZ)" | tee -a "$status"; }
 source "$pipeline_dir/common.sh"
 name=CP15_$tag; tname=${name}T          # T = with the pours
 cd "$data"
-for f in plan23_sequential.json plan23_floorplan.json trunks_CP15.json; do [ -f "$src/$f" ] || { note "missing $f: run the trunk-first run first"; exit 0; }; done
+# a prebuilt.kicad_pcb in the variant folder replaces the rebuild (used to test the routing stages on an older board)
+needed="trunks_CP15.json"; [ -f "$src/prebuilt.kicad_pcb" ] || needed="$needed plan23_sequential.json plan23_floorplan.json"
+for f in $needed; do [ -f "$src/$f" ] || { note "missing $f: run the trunk-first run first"; exit 0; }; done
 mkdir -p logs stage2_kicad/work/$tname
 copy_sidecars() { for suffix in kicad_pro kicad_dru clearance_matrix.json; do cp "stage2_kicad/$1.$suffix" "stage2_kicad/$2.$suffix"; done; }
 board_drc() {   # board name suffix [refill]
@@ -26,8 +28,14 @@ board_drc() {   # board name suffix [refill]
 }
 
 # 1. the placement board, then the pours and via arrays of the full-board trunk run
-build_candidate "$src/plan23_sequential.json" "$name" "$src/plan23_floorplan.json" > "$out/build.log" 2>&1
-note "CP15 rebuilt"
+if [ -f "$src/prebuilt.kicad_pcb" ]; then
+    cp "$src/prebuilt.kicad_pcb" "stage2_kicad/cand_$name.kicad_pcb"
+    $KICAD_PYTHON stage2_kicad/stage2c_rules.py "stage2_kicad/cand_$name.kicad_pcb" > "$out/build.log" 2>&1
+    note "prebuilt board used, rules written"
+else
+    build_candidate "$src/plan23_sequential.json" "$name" "$src/plan23_floorplan.json" > "$out/build.log" 2>&1
+    note "CP15 rebuilt"
+fi
 $KICAD_PYTHON stage3_pi/apply_trunks.py "stage2_kicad/cand_$name.kicad_pcb" "$src/trunks_CP15.json" "stage2_kicad/cand_$tname.kicad_pcb" > "$out/apply_trunks.log" 2>&1
 [ -f "stage2_kicad/cand_$tname.kicad_pcb" ] || { note "apply_trunks failed (see apply_trunks.log)"; exit 0; }
 copy_sidecars "cand_$name" "cand_$tname"
