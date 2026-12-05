@@ -39,7 +39,11 @@ def net_clearance(net):
     if net == 'PE': return CLEAR['ProtectiveEarth']
     if net in BUS: return CLEAR['DirectCurrentBus']
     return CLEAR['default']
-def clearance(a, b): return max(net_clearance(a), net_clearance(b))
+def clearance(a, b):
+    """copper-to-copper clearance of two nets. A pad with no net (e.g. the unused pins 2 / 4 of the motor connector CN1) is exempt
+    from the class clearance, exactly as in the KiCad rules (stage2_kicad/stage2c_rules.py: A.NetName != '' && B.NetName != '')."""
+    if not a or not b: return CLEAR['default']
+    return max(net_clearance(a), net_clearance(b))
 
 # ------------------------------------------------------------------ board geometry
 def num(v): return float(v)
@@ -221,6 +225,7 @@ def astar(starts, targets, free, cost, switch_cost, h_map, window):
 TRUNKS = []
 for trunk in spec['trunks']:
     net = trunk['net']
+    if os.environ.get('TRUNK_NETS') and net not in os.environ['TRUNK_NETS'].split(','): continue   # debug: route only these nets
     terminal_pads = []
     problems = []
     for name in trunk['terminals']:
@@ -267,6 +272,7 @@ for T_ in TRUNKS:
     for ref in {p['ref'] for p in T_['terminal_pads']}:
         near_part[ref] = dist_from(compose([p for p in T_['terminal_pads'] if p['ref'] == ref])) < spec['neck_mm']
     T_.update(free=free, soft=softm, switch=switch, own_tht=own_tht, own=own, own_pad_mask=own_pad_mask, near_part=near_part)
+    if os.environ.get('TRUNK_DEBUG'): T_['dists'] = dists
     print(f"  {net:8s} free F {free[0].mean():.2f} B {free[1].mean():.2f} FB {free[2].mean():.2f}  w {T_['w']} w2 {T_['w2'] and round(T_['w2'], 2)}", flush=True)
 
 SOFT_COST = float(spec.get('soft_obstacle_cost', 6.0))
@@ -303,7 +309,20 @@ def route_net(T_, occupancy, history, pres_fac):
         h_map = distance_transform_edt(~(tree[0] | tree[1])).astype(np.float32)
         path = astar(cells, targets, free, cost, T_['switch'], h_map, T_['window'])
         if path is None: path = astar(cells, targets, free, cost, T_['switch'], h_map, (0, NY, 0, NX))
-        if path is None: failed.append(f"{p['ref']}.{p['pad']}"); continue
+        if path is None:
+            failed.append(f"{p['ref']}.{p['pad']}")
+            if os.environ.get('TRUNK_DEBUG'):   # why: are the pad's own cells free, how far is the nearest free cell
+                for s_ in (0, 1, 2):
+                    mine = [(i, j) for st, i, j in cells if st == s_]
+                    if mine: print(f"    unreachable {p['ref']}.{p['pad']} layer {s_}: pad cells {len(mine)}, free {sum(bool(free[s_, i, j]) for i, j in mine)}", flush=True)
+                if T_.get('dists'):   # best slack per blocking source over the pad's cells (>= 0: not blocked by it)
+                    pi = [i for st, i, j in cells if st == 0]; pj = [j for st, i, j in cells if st == 0]
+                    hw_ = T_['wn'] / 2
+                    for c, same, dh, ds in T_['dists'][0]:
+                        c_ = min(c, OWN_PART_CLEARANCE) if same else c
+                        print(f"      pads clearance {c} same-part {same}: best slack over the pad {float(np.max(dh[pi, pj]) - (c_ + hw_ + MARGIN)):.2f} mm (closest pad cell {float(np.min(dh[pi, pj])):.2f}, farthest {float(np.max(dh[pi, pj])):.2f})", flush=True)
+                    print(f"      hole slack {float(np.max(hole_dist[pi, pj]) - (max(CLEAR['npth_hole'], net_clearance(net)) + hw_ + MARGIN)):.2f}, edge slack {float(np.max(edge_dist[pi, pj]) - (CLEAR['board_edge'] + hw_ + MARGIN)):.2f}, secondary slack {float(np.max(secondary_dist[pi, pj]) - (hw_ + MARGIN)):.2f}", flush=True)
+            continue
         paths.append(path); mark(path); mark(cells); joined.append(p)
     return paths, failed, joined
 
