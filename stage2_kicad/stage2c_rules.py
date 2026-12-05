@@ -1,0 +1,116 @@
+"""Stage 2C routing rules: net classes + class-to-class clearance matrix (KiCad 10 python).
+
+Clearances follow the stage-1 Altium rule set (reports/rules_dump.txt) as a matrix between
+classes, instead of KiCad's "largest of the two classes" rule, so that a divider resistor's
+middle node (no class in Altium) is not pushed 3 mm away from its own mains pad.
+Track widths are a routing-trial deviation: Mains / PE / bus use 2.0 mm (stage 1 asks
+3.0 / 2.5 / 2.5 mm minimum) because Freerouting cannot neck down into 5.08 mm-pitch pins;
+stage 3 widens those paths with copper pours.
+
+Writes, next to the board:
+  <board>.kicad_pro   net classes (all base clearances 0.2 mm) + exact-name patterns
+  <board>.kicad_dru   the same clearance matrix as KiCad custom rules (for KiCad DRC)
+  <board>.clearance_matrix.json   for stage2c_dsn_class_clearance.py (Freerouting DSN)
+usage: <KiCad python> stage2c_rules.py board.kicad_pcb"""
+import sys, json, copy, itertools
+from pathlib import Path
+import pcbnew
+
+board_path = Path(sys.argv[1])
+here = Path(__file__).resolve().parent
+board = pcbnew.LoadBoard(str(board_path))
+voltage_map = json.loads((here / 'voltage_map_full.json').read_text(encoding='utf-8'))
+zones = json.loads((here / 'zones.json').read_text(encoding='utf-8'))
+zone_of = {ref: zone for zone, value in zones.items() for ref in value['refs']}
+for ref, zone in json.loads((here / 'zone_assignments.json').read_text(encoding='utf-8')).items():
+    zone_of.setdefault(ref, zone)
+
+# name: (track width, via diameter, via drill) in mm
+CLASSES = {
+    'Default': (0.25, 0.6, 0.3), 'Mains': (2.0, 1.0, 0.5), 'ProtectiveEarth': (2.0, 1.0, 0.5),
+    'DirectCurrentBus': (2.0, 1.0, 0.5), 'PGND': (1.0, 1.0, 0.5), 'PowerRail': (0.8, 1.0, 0.5),
+    'LogicRail': (0.5, 1.0, 0.5), 'ShuntKelvin': (0.3, 0.6, 0.3), 'LowVoltageSignal': (0.25, 0.6, 0.3),
+    'IsolatedSecondary': (0.25, 0.6, 0.3), 'IsolationBridge': (0.25, 0.6, 0.3),
+}
+BASE_CLEARANCE = 0.2
+FIXED_MEMBERS = {
+    'Mains': ['AC_L', '$2N4377', 'AC_N', 'PL', 'PN', 'PL1', 'HEAT_L', 'HEAT_N'],
+    'ProtectiveEarth': ['PE'], 'DirectCurrentBus': ['VBUS1', 'U', 'V', 'W', '$2N4276', '$2N4299'], 'PGND': ['PGND'],
+    'PowerRail': ['+24V', '+15V', 'MCU_+15V'], 'LogicRail': ['+5V'],
+    'ShuntKelvin': ['I_SHUNT', 'I_A', 'I_B'], 'IsolationBridge': ['$2N4243', '$2N4612'],
+}
+LOW_VOLTAGE_ZONES = {'Z7_LowVoltagePower', 'Z8_MCU_Analog'}
+
+net_parts = {}
+for footprint in board.Footprints():
+    for pad in footprint.Pads():
+        name = pad.GetNetname()
+        if name:
+            net_parts.setdefault(name, set()).add(footprint.GetReference())
+members = {name: list(nets) for name, nets in FIXED_MEMBERS.items()}
+assigned = {net for nets in FIXED_MEMBERS.values() for net in nets}
+SECONDARY_ZONES = {'Z6_IsolatedSecondary'}
+# isolated side: marked 640 V in the voltage map, VISOUT, or a net that only touches secondary-zone parts
+members['IsolatedSecondary'] = sorted(n for n, refs in net_parts.items() if n not in assigned and (
+    voltage_map.get(n) == 640 or n == 'VISOUT' or all(zone_of.get(r) in SECONDARY_ZONES for r in refs)))
+assigned |= set(members['IsolatedSecondary'])
+members['LowVoltageSignal'] = sorted(n for n, refs in net_parts.items()
+                                     if n not in assigned and all(zone_of.get(r) in LOW_VOLTAGE_ZONES for r in refs))
+
+LOW_VOLTAGE = ['PGND', 'PowerRail', 'LogicRail', 'ShuntKelvin', 'LowVoltageSignal']
+matrix = {}
+def pair(a, b, value):
+    matrix[tuple(sorted((a, b)))] = value
+for other in ['Mains', 'DirectCurrentBus', 'ProtectiveEarth'] + LOW_VOLTAGE:
+    pair('Mains', other, 3.0)                       # Clearance_Mains_*
+pair('DirectCurrentBus', 'ProtectiveEarth', 3.0)    # Clearance_Bus_To_ProtectiveEarth
+pair('DirectCurrentBus', 'DirectCurrentBus', 2.5)   # Clearance_Bus_Between_Potentials
+pair('DirectCurrentBus', 'PGND', 2.0)               # Clearance_Bus_To_PrimaryGround
+for other in ['PowerRail', 'LogicRail', 'ShuntKelvin', 'LowVoltageSignal']:
+    pair('DirectCurrentBus', other, 2.5)            # Clearance_Bus_To_LowVoltage
+for other in CLASSES:
+    if other not in ('IsolatedSecondary', 'ProtectiveEarth', 'IsolationBridge'):
+        pair('IsolatedSecondary', other, 6.0)       # Clearance_Reinforced_Isolation
+
+# ---- .kicad_pro
+project_path = board_path.with_suffix('.kicad_pro')
+template = json.loads((here / 'stage2b_project_template.kicad_pro').read_text(encoding='utf-8-sig'))
+base = template['net_settings']['classes'][0]
+classes = []
+for index, (name, (width, via, drill)) in enumerate(CLASSES.items()):
+    item = copy.deepcopy(base)
+    item.update(name=name, track_width=width, clearance=BASE_CLEARANCE, via_diameter=via, via_drill=drill,
+                priority=(2147483647 if name == 'Default' else index))
+    classes.append(item)
+template['net_settings']['classes'] = classes
+template['net_settings']['netclass_assignments'] = {}
+template['net_settings']['netclass_patterns'] = [{'netclass': name, 'pattern': net} for name, nets in members.items() for net in nets]
+project_path.write_text(json.dumps(template, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+
+# ---- .kicad_dru
+lines = ['(version 1)']
+for (a, b), value in sorted(matrix.items()):
+    condition = f"A.NetClass == '{a}' && B.NetClass == '{b}'" if a == b else \
+        f"(A.NetClass == '{a}' && B.NetClass == '{b}') || (A.NetClass == '{b}' && B.NetClass == '{a}')"
+    if a == b:
+        condition += " && A.Net != B.Net"
+    condition = f"A.NetName != '' && B.NetName != '' && ({condition})"  # pads with no net (e.g. T3 pins 9, 10) are exempt
+    lines.append(f'(rule "clearance {a} - {b}"\n  (constraint clearance (min {value}mm))\n  (condition "{condition}"))')
+# a part's own pad pitch is fixed by its maker (BD1 bridge 2.08 mm, U6 triac 2.74 mm between mains pads): exempt pad-to-pad
+# inside the same footprint (later rules win in KiCad); copper between those pads still follows the matrix
+# 12-05: the bus-capacitor balancing resistors R97 / R98 / R103 / R104 (1206, across about half the bus) and the doubler
+# jumper CN7 (2.54 mm pitch, PN / bus midpoint) joined once $2N4299 became a bus-class net
+OWN_PAD_PITCH_MM = {'BD1': 2.0, 'U6': 2.0, 'R97': 1.7, 'R98': 1.7, 'R103': 1.7, 'R104': 1.7, 'CN7': 1.3}
+for ref, pitch in OWN_PAD_PITCH_MM.items():
+    lines.append(f'(rule "own pad pitch {ref}"\n  (constraint clearance (min {pitch}mm))\n'
+                 f'  (condition "A.Type == \'Pad\' && B.Type == \'Pad\' && A.memberOfFootprint(\'{ref}\') && B.memberOfFootprint(\'{ref}\')"))')
+# heatsink HS1 is a raised plate on the U2 / U6 cases: its outline may cover those parts and low-profile SMD parts
+# (rules P22, heatsink_blocks.json low_profile_under); the placer already keeps tall parts out from under it
+lines.append('(rule "raised heatsink HS1"\n  (constraint courtyard_clearance)\n  (severity ignore)\n'
+             '  (condition "A.Reference == \'HS1\' || B.Reference == \'HS1\'"))')
+board_path.with_suffix('.kicad_dru').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+# ---- matrix for the DSN patch
+board_path.with_suffix('.clearance_matrix.json').write_text(json.dumps(
+    {'base_clearance_mm': BASE_CLEARANCE, 'pairs': [[a, b, v] for (a, b), v in sorted(matrix.items())]}, indent=1), encoding='utf-8')
+print('classes', {name: len(nets) for name, nets in members.items()}, 'matrix pairs', len(matrix))

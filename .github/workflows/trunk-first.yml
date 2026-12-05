@@ -1,0 +1,86 @@
+name: 先铜皮后布局（每个输入区方案一台机器）
+
+on:
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: 输入区方案列表（下扩 mm:J7/J6 出线环 mm），JSON 数组
+        default: '["5:4","5:3","5:2","8:4","8:3","8:2","10:4","10:3","10:2"]'
+      data_ref:
+        description: 私有数据仓库的分支
+        default: master
+      loop_seconds:
+        description: 先铜皮循环里每个分区的求解秒数
+        default: "60"
+      place_seconds:
+        description: 全板布局每个分区的求解秒数
+        default: "150"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trunk-first
+  cancel-in-progress: false
+
+jobs:
+  variant:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        variant: ${{ fromJSON(inputs.variants) }}
+    steps:
+      - name: 拉引擎代码（本仓库）
+        uses: actions/checkout@v4
+        with:
+          path: engine
+
+      - name: 拉板子数据（私有仓库，部署密钥）
+        uses: actions/checkout@v4
+        with:
+          repository: qogirli/ai-layout-f1-power
+          ref: ${{ inputs.data_ref }}
+          ssh-key: ${{ secrets.DATA_REPO_DEPLOY_KEY }}
+          path: data
+          persist-credentials: true
+
+      - name: 装 KiCad 10
+        run: |
+          sudo add-apt-repository -y ppa:kicad/kicad-10.0-releases > /dev/null
+          sudo apt-get update -qq > /dev/null
+          sudo apt-get install -y -qq --no-install-recommends kicad > /dev/null
+          kicad-cli version
+
+      - name: 装 Python 包（ortools / shapely / scipy，能 import pcbnew）
+        run: |
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q ortools shapely scipy numpy pillow
+          "$RUNNER_TEMP/venv/bin/python" -c "import pcbnew, ortools, shapely, scipy; print('pcbnew', pcbnew.Version(), 'cpus', __import__('os').cpu_count())"
+
+      - name: 引擎代码覆盖到数据目录
+        run: |
+          for dir in stage2_cpsat stage2_kicad stage3_pi; do cp engine/$dir/*.py data/$dir/; done
+
+      - name: 运行（求解输出只写进私有仓库的日志文件）
+        env:
+          PY: ${{ runner.temp }}/venv/bin/python
+          LOOP_SECONDS: ${{ inputs.loop_seconds }}
+          PLACE_SECONDS: ${{ inputs.place_seconds }}
+        run: bash engine/pipeline/run_trunk_first.sh data "${{ matrix.variant }}"
+
+      - name: 结果推回私有仓库
+        if: always()
+        working-directory: data
+        run: |
+          git config user.name "ai-layout-engine actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add -f results/stage3/CP15
+          git commit -q -m "CP15 方案 ${{ matrix.variant }}：GitHub Actions 运行 ${{ github.run_id }} 的结果" || exit 0
+          for attempt in 1 2 3 4 5 6; do
+            git pull -q --rebase origin "${{ inputs.data_ref }}" && git push -q origin "HEAD:${{ inputs.data_ref }}" && exit 0
+            sleep $((attempt * 7))
+          done
+          exit 1
