@@ -43,6 +43,9 @@ FANOUT_HALO = {r: float(FLOORPLAN.get('fanout_halo_mm', 1.0)) for r in FLOORPLAN
 # escape halo (12-05): free ring around a terminal so its pour can leave it (J7 was sealed by F1 and hole H1)
 FANOUT_HALO.update({r: float(mm) for r, mm in FLOORPLAN.get('escape_halo_mm', {}).items()})
 FIXED_PARTS = {}
+# debug switches for infeasibility hunting (pipeline/diagnose_infeasible.py): DEBUG_OFF=holes,clearance,inset,edge switches whole rule
+# families off; FEASIBILITY_ONLY=1 drops the objective so the solver stops at the first solution; SHOW_MEMBERS=1 prints the group's parts
+DEBUG_OFF = {x for x in os.environ.get('DEBUG_OFF', '').split(',') if x}
 # trunk-first loop (12-05): 'only_parts' = place just these (high-current trunk terminals); 'spacing' = extra pad-box gaps
 # [refA, refB, mm] that the trunk router asked for where two trunks could not pass between those parts
 def block_of(ref): return MEMBER_OF[ref][0] if ref in MEMBER_OF else ref
@@ -237,6 +240,7 @@ def tht(r): return any(t != 'smd' for *_, t in comps[r]['pads'])
 def clearance_rules(a, b):
     """[(owner, mm)]: the high-clearance pad box of owner (a or b) keeps mm from every pad of the other part
     (only when the other part has a net different from those high-voltage nets); low-voltage pads keep the default"""
+    if 'clearance' in DEBUG_OFF: return []
     rules = []
     for owner, other in ((a, b), (b, a)):
         high = hv_nets(owner)
@@ -286,6 +290,7 @@ for group in GROUPS:
     refs = [r for r in comps if zone_of[r] in group]
     if ONLY_PARTS is not None: refs = [r for r in refs if r in ONLY_PARTS]   # trunk-first: place the high-current parts alone
     if not refs: continue
+    if os.environ.get('SHOW_MEMBERS'): print('    MEMBERS', json.dumps({'group': group, 'fixed': [r for r in refs if r in FIXED_PARTS], 'flexible': [r for r in refs if r not in FIXED_PARTS]}), flush=True)
     # variable domain = bounding box of every rectangle the group's parts may use, borrowed band halves included
     # (before, the band halves lay outside the domain of Z6 / Z7 parts, so U3's decaps could never reach U3)
     usable = [ZR[g] for g in group] + [rect for name, rect in band_halves.items() if any(band_side_of(g) == name and touching(rect, ZR[g]) for g in group)]
@@ -418,7 +423,7 @@ for group in GROUPS:
         if V[r]['bx'] is None: continue
         if isinstance(V[r]['bx'], list): BX += V[r]['bx']; BY += V[r]['by']
         else: BX.append(V[r]['bx']); BY.append(V[r]['by'])
-    for hname, hp in holes.items():
+    for hname, hp in ({} if 'holes' in DEBUG_OFF else holes).items():
         s = q(2.94 + 8.0); hx, hy = q(hp['x']) - s // 2, q(hp['y']) - s // 2
         if hx < zx1 and hx + s > zx0 and hy < zy1 and hy + s > zy0:
             for L, M_, k in ((IX, IY, 'i'), (BX, BY, 'b'), (TX, TY, 't')):
@@ -498,7 +503,7 @@ for group in GROUPS:
                 separate((V[a]['x'], V[a]['y'], V[a]['xe'], V[a]['ye']), (V[b]['x'], V[b]['y'], V[b]['xe'], V[b]['ye']), q(5.0))
     for r in refs:
         own = max([CLASS_CLEARANCE.get(n, 0.2) for n in part_nets(r)] + [0.2])
-        if own >= 2.5:
+        if own >= 2.5 and 'inset' not in DEBUG_OFF:
             inset = q(own / 2 + CLEAR_MARGIN)
             for flag, g in V[r]['inzone']:
                 rect = ZR[g]
@@ -506,7 +511,7 @@ for group in GROUPS:
                 for k, (edge, e, sign) in enumerate(((rect[0], box[0], 1), (rect[1], box[1], 1), (rect[2], box[2], -1), (rect[3], box[3], -1))):
                     if min(abs(edge - v) for v in (X0, Y0, X1, Y1)) <= q(0.3) or edge_is_internal(rect, k, group): continue
                     m.add(sign * (e - edge) >= inset).only_enforce_if(flag)
-        if r in EDGE:
+        if r in EDGE and 'edge' not in DEBUG_OFF:
             l = [m.new_bool_var('') for _ in range(4)]
             m.add(V[r]['x'] <= X0 + q(0.5)).only_enforce_if(l[0]); m.add(V[r]['xe'] >= X1 - q(0.5)).only_enforce_if(l[1])
             m.add(V[r]['y'] <= Y0 + q(0.5)).only_enforce_if(l[2]); m.add(V[r]['ye'] >= Y1 - q(0.5)).only_enforce_if(l[3]); m.add_bool_or(l)
@@ -635,9 +640,9 @@ for group in GROUPS:
                 if p['h'] < p['w']:
                     m.add_bool_or([e[0].Not(), V[r]['o'][k].Not()]); m.add_bool_or([e[1].Not(), V[r]['o'][k].Not()])
         return e
-    for r in SINGLE_EDGE:
+    for r in ([] if 'edge' in DEBUG_OFF else SINGLE_EDGE):
         if r in V: edge_choice(r, [r])
-    for g in EDGE_GROUPS:
+    for g in ([] if 'edge' in DEBUG_OFF else EDGE_GROUPS):
         members = [r for r in g['refs'] if r in V]
         if not members: continue
         e = edge_choice(g['name'], members)
@@ -687,7 +692,7 @@ for group in GROUPS:
         terms.append(weight * (hx - lx + hy - ly))
     terms.append(BOTTOM_PENALTY * sum(V[r]['top'].Not() for r in refs if len(V[r]['opts']) > 4))
     terms.append(BORROW_PENALTY * sum(flag for r in refs for flag, g in V[r]['inzone'] if g not in V[r]['own']))
-    m.minimize(sum(terms))
+    if not os.environ.get('FEASIBILITY_ONLY'): m.minimize(sum(terms))
     solver = cp_model.CpSolver(); solver.parameters.max_time_in_seconds = SECONDS * max(1.0, len(refs) / 30); solver.parameters.num_workers = os.cpu_count() or 8
     if os.environ.get('HINT_FIX'): solver.parameters.fix_variables_to_their_hinted_value = True   # test: is the hint feasible in this model?
     if os.environ.get('LADDER_CORE'): solver.parameters.num_workers = 1
