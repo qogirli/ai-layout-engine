@@ -45,6 +45,7 @@ note "trunk-first loop finished"
 if [ ! -f "$work/hv_trunks_final.json" ]; then note "pours still clash: no full placement"; exit 0; fi
 
 $PY trunk_feedback.py "$work/hv_trunks_final.json" "$out/plan22b_floorplan.json" "$work/hv_place_final.json" "$out/plan23_floorplan.json" > "$out/feedback.log" 2>&1
+if [ ! -f "$out/plan23_floorplan.json" ]; then note "trunk feedback failed (see feedback.log)"; exit 0; fi
 cd "$data/stage2_cpsat"
 SEQUENTIAL=1 $PY module_place.py "$out/plan23_floorplan.json" "$out/plan23_sequential.json" "${PLACE_SECONDS:-150}" > "$out/plan23_sequential.log" 2>&1
 note "full placement finished"
