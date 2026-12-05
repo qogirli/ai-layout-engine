@@ -72,6 +72,8 @@ jobs:
           git config user.email "actions@users.noreply.github.com"
           git add -f results/stage3/CP15
           git commit -q -m "CP15 方案 ${{ matrix.variant }}：GitHub Actions 运行 ${{ github.run_id }} 的结果" || exit 0
+          # the setup step copied the engine code over tracked files of the data checkout: not results, and they stop "pull --rebase"
+          git checkout -q -- .
           for attempt in 1 2 3 4 5 6; do
             git pull -q --rebase origin "${{ inputs.data_ref }}" && git push -q origin "HEAD:${{ inputs.data_ref }}" && exit 0
             sleep $((attempt * 7))
