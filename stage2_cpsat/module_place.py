@@ -23,6 +23,10 @@ sys.argv = ['x', os.path.join(here, '../stage2_kicad/cand_O_original.kicad_pcb')
 exec(open(os.path.join(here, 'cpsat_two_stage_place.py'), encoding='utf-8').read().split('# ---------------- Stage A')[0])
 
 FLOORPLAN = json.load(open(floorplan_path))
+# zone_override {ref: zone}: a part whose home zone has no room is placed with another zone of the same voltage domain
+# (run 6, diagnose_infeasible: T2 [THT 19.8 x 10.7 mm] has no place left in Z2 beside the fixed T1 / RL1 / R89 / R53)
+for ref_, zone_ in FLOORPLAN.get('zone_override', {}).items():
+    if ref_ in zone_of: zone_of[ref_] = zone_
 # a zone is a rectangle [x0, y0, x1, y1] or a rectilinear polygon given as a list of rectangles (12-05, qogir: plan zones
 # as polygons); the extra rectangles become sub-zones "<zone>#2", "<zone>#3" that the zone's parts use without penalty
 ZR, SUBZONES = {}, {}
@@ -586,6 +590,9 @@ for group in GROUPS:
     LADDER_LITS = []
     for ladder in FLOORPLAN.get('ladders', []):
         members = [r for r in refs if zone_of[r] == ladder['zone'] and r not in ladder.get('exempt', [])]
+        # the ladder shapes the pours between the trunk terminals; once those are fixed (full placement) the low-current taps (bleeder
+        # resistors R93 / R94 / R99 / R100 ...) are free: run 6 diagnose, Z1 had no place for R93 inside the ladder's L-side
+        if FIXED_PARTS and not ladder.get('taps_constrained'): members = [r for r in members if r in FIXED_PARTS]
         if not members: continue
         subs = [ZR[z_] for z_ in SUBZONES.get(ladder['zone'], [ladder['zone']])]   # polygon zone: bounding box of its rectangles
         lz = (min(r_[0] for r_ in subs), min(r_[1] for r_ in subs), max(r_[2] for r_ in subs), max(r_[3] for r_ in subs)); g = q(ladder.get('gap_mm', 3.0))

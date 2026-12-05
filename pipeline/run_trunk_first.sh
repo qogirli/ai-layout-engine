@@ -35,7 +35,11 @@ source "$pipeline_dir/common.sh"
 
 if [ -n "$resume" ]; then
     note "start variant $variant (resumed at $resume, loop result reused)"
-    for f in "$out/plan22b_floorplan.json" "$work/hv_trunks_final.json" "$work/hv_place_final.json"; do [ -f "$f" ] || { note "cannot resume: $f missing"; exit 0; }; done
+    for f in "$work/hv_trunks_final.json" "$work/hv_place_final.json"; do [ -f "$f" ] || { note "cannot resume: $f missing"; exit 0; }; done
+    # same zones as the loop used, plus the keys added to plan22_floorplan.json since (zone_override ...): rebuild the variant's floorplan without a solve
+    cd "$data/stage2_cpsat"
+    PICK_VARIANT=$variant PICK_SKIP_SOLVE=1 $PY pick_floorplan.py plan22_floorplan.json "$out/plan22b_floorplan.json" 30 > "$out/pick.log" 2>&1
+    [ -f "$out/plan22b_floorplan.json" ] || { note "cannot resume: variant floorplan not written (pick.log)"; exit 0; }
 else
     note "start variant $variant"
     cd "$data/stage2_cpsat"
@@ -59,7 +63,7 @@ cd "$data/stage2_cpsat"
 # (a) hard corridors: information only (run 5: Z1 and Z2 have no room for every part beside the corridors)
 # (b) soft corridors (KEEPOUT_PENALTY): a part may overlap the corridor of a foreign net at a cost; this one has to pass, the trunk router
 #     on the finished board then goes around the real parts
-CHECK_ZONES=${CHECK_ZONES:-Z1_ACInput_EMI,Z2_Heater}
+CHECK_ZONES=${CHECK_ZONES:-Z1_ACInput_EMI,Z2_Heater,Z5_FlybackPrimary}   # Z5 takes T2 (zone_override)
 export KEEPOUT_PENALTY=${KEEPOUT_PENALTY:-30000}
 failed_zones_of() { $PY -c "import json,sys; print(','.join(z for z in json.load(open(sys.argv[1])).get('failed_zones', []) if '#' not in z))" "$1" 2>/dev/null; }
 SEQUENTIAL=1 FEASIBILITY_ONLY=1 KEEPOUT_PENALTY=0 ONLY_ZONES=$CHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck_hard.json" "${PRECHECK_SECONDS:-30}" > "$out/precheck_hard.log" 2>&1
