@@ -1,0 +1,17 @@
+name: 装 Java 和 Freerouting
+description: Temurin 21 + Freerouting 2.6.0（核对 SHA-256），jar 路径写进 FREEROUTING_JAR
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+    - name: 下载 Freerouting 2.6.0
+      shell: bash
+      run: |
+        jar="$RUNNER_TEMP/freerouting-2.6.0.jar"
+        curl -fsSL -o "$jar" https://github.com/freerouting/freerouting/releases/download/v2.6.0/freerouting-2.6.0.jar
+        echo "a2929fe37767a71d119f52ac99a1615a9aa2b0538742fa514ddafd72a7785729  $jar" | sha256sum -c -
+        echo "FREEROUTING_JAR=$jar" >> "$GITHUB_ENV"
+        java -version 2>&1 | head -1
