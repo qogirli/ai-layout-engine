@@ -1,12 +1,12 @@
 name: 装 Java 和 Freerouting
-description: Temurin 21 + Freerouting 2.6.0（核对 SHA-256），jar 路径写进 FREEROUTING_JAR
+description: Temurin 25 + Freerouting 2.6.0（核对 SHA-256），jar 路径写进 FREEROUTING_JAR
 runs:
   using: composite
   steps:
     - uses: actions/setup-java@v4
       with:
         distribution: temurin
-        java-version: '21'
+        java-version: '25'
     - name: 下载 Freerouting 2.6.0
       shell: bash
       run: |
