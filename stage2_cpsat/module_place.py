@@ -104,6 +104,7 @@ KEEPOUT_PENALTY = int(os.environ.get('KEEPOUT_PENALTY', 0))
 # the neighbours placed later; the clearance to every part already placed or fixed is kept either way. 12-05: with 17 fixed terminals Z1 of the 8:4 and
 # 10:2 variants had no place left for four 1206 bleeder resistors until this reserve was dropped (diagnose_infeasible: needs holes + clearance + inset).
 INSET_OFF_ZONES = set(filter(None, os.environ.get('INSET_OFF_ZONES', '').split(',')))
+RESCUE_SECONDS = float(os.environ.get('RESCUE_SECONDS', 90))   # a zone without a first solution after the time limit: second try without the objective (0 = off)
 soft_violations = []   # (ref, layer, 0/1 variable) of the group being built
 corridor_overlaps = []   # [ref, layer, zone] of the parts that gave up a soft corridor (written to the result)
 FORCE_TOP_PREFIX = ('LED', 'TP', 'SW', 'KEY', 'BUZ')            # must be visible / reachable
@@ -765,6 +766,29 @@ for group in GROUPS:
     if os.environ.get('HINT_FIX'): solver.parameters.fix_variables_to_their_hinted_value = True   # test: is the hint feasible in this model?
     if os.environ.get('LADDER_CORE'): solver.parameters.num_workers = 1
     status = solver.solve(m)
+    if status == cp_model.UNKNOWN and not os.environ.get('FEASIBILITY_ONLY') and RESCUE_SECONDS > 0:
+        # no first solution within the limit (12-05: Z5 of 10:3 and 8:3, 44 parts, UNKNOWN after 176 s although the zone alone is feasible in seconds
+        # without the objective): find any legal placement without the objective, then improve it from there. Nothing is relaxed.
+        try:
+            first = cp_model.CpSolver(); first.parameters.max_time_in_seconds = RESCUE_SECONDS; first.parameters.num_workers = os.cpu_count() or 8
+            m.clear_objective()
+            if soft_violations: m.minimize(KEEPOUT_PENALTY * sum(v for _, _, v in soft_violations))
+            first_status = first.solve(m)
+            print(f'    rescue without objective: {first.status_name(first_status)} {first.wall_time:.0f}s', flush=True)
+            if first_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                m.clear_hints()
+                for r in refs:
+                    for c in V[r]['o']: m.add_hint(c, first.value(c))
+                    m.add_hint(V[r]['x'], first.value(V[r]['x'])); m.add_hint(V[r]['y'], first.value(V[r]['y']))
+                    for flag, g in V[r]['inzone']: m.add_hint(flag, first.value(flag))
+                m.clear_objective(); m.minimize(sum(terms))
+                second = cp_model.CpSolver(); second.parameters.max_time_in_seconds = solver.parameters.max_time_in_seconds
+                second.parameters.num_workers = os.cpu_count() or 8
+                second_status = second.solve(m)
+                print(f'    improved from it: {second.status_name(second_status)} {second.wall_time:.0f}s', flush=True)
+                solver, status = (second, second_status) if second_status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else (first, first_status)
+        except Exception as error:
+            print('    rescue failed:', error, flush=True)
     if os.environ.get('LADDER_CORE') and status == cp_model.INFEASIBLE:
         print('    ladder core:', [m.proto.variables[i].name for i in solver.sufficient_assumptions_for_infeasibility()])
     print(f'{"+".join(g[:3] for g in group):22s} parts {len(refs):3d} loops {nloop:2d} decaps {ndecap:3d} {solver.status_name(status)} {solver.wall_time:.0f}s objective {solver.objective_value if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None}', flush=True)
