@@ -1,0 +1,265 @@
+"""Local re-place on a routed board: a few small parts go where their pads can reach their nets; their old tracks are taken out.
+
+usage: replace_parts.py BOARD OUT_BOARD --plan PLAN.json --drc DRC.json [--report R.json] [--verify] [--pro ...] [--matrix ...] [--trunks ...]
+       prints one line of counts only; the report (parts, places) is for the private data repository.
+
+Why (12-06): once every net had its voltage class, seven connections stayed open, and lower distances between high and low voltage opened none of them
+(corridor_report.py: the doors are shut by a pad of the other pole, by the node track of the own circuit, by a pour). The parts stand wrong: a test point in
+the middle of another circuit, a divider chain 80 mm from the transformer it feeds, a snubber whose bus pads look away from the bus. No track repairs that; a
+person at the layout tool picks the part up and puts it down where its pads look at their nets. This step does the same, part by part in the order of the plan:
+  - the tracks and vias that hang on the pads of the part are taken out (each stub up to the next junction, pad of another part or pour);
+  - every place on a grid around the search centre and every allowed turn is tried; a place is LEGAL when the courtyard lies inside the board and overlaps no
+    other courtyard of its side, and every pad keeps the rule distance of its class from all foreign copper of its layers (pads, tracks, vias, pours) and from
+    the holes, and lies on no via;
+  - of the legal places the one with the lowest cost wins: for every pad the length of the straight link to the copper of its net (the piece of the net with
+    the most pads; a net whose other pads all belong to parts later in the plan waits for them), plus a fixed price when that link is not free at the class
+    width, plus a price for a link that needs the other side of the board; a little for the distance moved;
+  - the part stays where it is when no legal place is cheaper than its present one.
+The completion router then joins the pads; what it cannot join shows up in the corridor report again.
+
+PLAN.json: {"drop_doubling_tracks_of": [net, ...], "parts": [{"ref": "R1", "radius": 12, "rotations": [0, 90, 180, 270], "around": "net" | "R2.1" | [x, y], "shift": [dx, dy], "rotate": deg}]}
+  "shift" / "rotate": this move and no search. "force": the best legal place of the search is taken even when the cost says the part could stay. "around": the centre of the search ("net": the copper of the part's net with the fewest pads that is nearest)."""
+import sys, os, re, json, math, collections
+
+args = sys.argv[1:]
+def option(name, default=None): return args[args.index(name) + 1] if name in args else default
+board_path, out_path = args[0], args[1]
+plan = json.load(open(option('--plan'), encoding='utf-8')); report_path = option('--report')
+router = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'rescue_router.py')
+source = open(router, encoding='utf-8').read().split('\nrebuild_tree()\nreport = {')[0]   # parser, rules, items, connectivity of the completion router
+saved = sys.argv[:]; sys.argv = [router, board_path, os.devnull]
+for name in ('--drc', '--pro', '--matrix', '--trunks'):
+    if name in args: sys.argv += [name, option(name)]
+env = {'__file__': router, '__name__': 'replace_parts_env'}
+exec(compile(source, router, 'exec'), env)
+sys.argv = saved
+from shapely.geometry import Point, MultiPoint, LineString
+from shapely.affinity import translate, rotate
+from shapely.ops import unary_union, nearest_points
+items, clearance_of, class_of, class_width, outline, holes, root, find, nearby, components = (env[k] for k in ('items', 'clearance_of', 'class_of', 'class_width', 'outline', 'holes', 'root', 'find', 'nearby', 'components'))
+HOLE_CLEARANCE, PLANE_LAYERS, largest_clearance, base_clearance = env['HOLE_CLEARANCE'], env['PLANE_LAYERS'], env['largest_clearance'], env['base_clearance']
+VIA_PAD_GAP = env['VIA_PAD_GAP']
+env['rebuild_tree']()
+STEP, FINE, LINK_BLOCKED, OTHER_SIDE, MOVE_WEIGHT, EDGE = 0.5, 0.1, 25.0, 4.0, 0.02, 0.5
+part_of = lambda pad: pad.ref.rsplit('.', 1)[0]
+pads_of = collections.defaultdict(list)
+for it in items:
+    if it.kind == 'pad': pads_of[part_of(it)].append(it)
+index_of = {id(it): i for i, it in enumerate(items)}
+
+# ---- footprints: origin, angle, side, courtyard (hull of what is drawn on the courtyard layer; without one, the hull of the pads plus 0.25 mm)
+origin, courtyard, side, has_zone = {}, {}, {}, set()
+for fp in find(root, 'footprint'):
+    at = find(fp, 'at')[0]; fx, fy = float(at[1]), float(at[2]); degrees = float(at[3]) if len(at) > 3 else 0.0; angle = math.radians(degrees)
+    ref = next((p[2] for p in find(fp, 'property') if p[1] == 'Reference'), '?'); origin[ref] = (fx, fy, degrees)
+    if find(fp, 'zone'): has_zone.add(ref)
+    points = []
+    for kind in ('fp_line', 'fp_rect', 'fp_poly', 'fp_circle'):
+        for graphic in find(fp, kind):
+            layer = next((c[1] for c in graphic if isinstance(c, list) and c and c[0] == 'layer'), '')
+            if not str(layer).endswith('.CrtYd'): continue
+            side[ref] = layer
+            for child in graphic:
+                if not isinstance(child, list) or not child: continue
+                if child[0] in ('start', 'end', 'center') and len(child) >= 3: points.append((float(child[1]), float(child[2])))
+                if child[0] == 'pts': points += [(float(xy[1]), float(xy[2])) for xy in child[1:] if isinstance(xy, list) and xy and xy[0] == 'xy']
+            if kind == 'fp_rect' and len(points) >= 2: (x1, y1), (x2, y2) = points[-2], points[-1]; points += [(x1, y2), (x2, y1)]
+            if kind == 'fp_circle' and len(points) >= 2:
+                (cx, cy), (ex, ey) = points[-2], points[-1]; radius = math.hypot(ex - cx, ey - cy)
+                points += [(cx + radius * math.cos(k * math.pi / 8), cy + radius * math.sin(k * math.pi / 8)) for k in range(16)]
+    board_points = [(fx + px * math.cos(angle) + py * math.sin(angle), fy - px * math.sin(angle) + py * math.cos(angle)) for px, py in points]
+    if len(board_points) >= 3: courtyard[ref] = MultiPoint(board_points).convex_hull
+    elif pads_of.get(ref): courtyard[ref] = unary_union([pad.geom for pad in pads_of[ref]]).convex_hull.buffer(0.25); side.setdefault(ref, 'F.CrtYd' if 'F.Cu' in pads_of[ref][0].layers else 'B.CrtYd')
+inside = outline.buffer(-EDGE) if outline is not None else None
+from shapely.strtree import STRtree
+court_refs = sorted(courtyard); court_tree = STRtree([courtyard[r] for r in court_refs])
+
+def moved(geom, ref, turn, dx, dy):
+    """the part turned by `turn` degrees (the way the board file counts them: counter-clockwise on the screen) about its origin, then shifted"""
+    fx, fy, _ = origin[ref]
+    return translate(rotate(geom, -turn, origin=(fx, fy)) if turn else geom, dx, dy)
+
+def strip(ref):
+    """the tracks / vias hanging on the pads of the part: each stub up to the next junction, pad of another part or pour"""
+    removed = []
+    for pad in pads_of[ref]:
+        if not pad.net: continue
+        wire = lambda j: items[j].alive and items[j].kind in ('track', 'via') and not items[j].locked and items[j].net == pad.net
+        stack = [j for j in nearby(pad.geom) if wire(j) and set(items[j].layers) & set(pad.layers) and items[j].geom.intersects(pad.geom)]
+        while stack:
+            i = stack.pop(); it = items[i]
+            if not it.alive: continue
+            it.alive = False; removed.append(i)
+            touching = [j for j in nearby(it.geom) if j != i and items[j].alive and items[j].net == it.net and set(items[j].layers) & set(it.layers) and items[j].geom.intersects(it.geom)]
+            if any(items[j].kind == 'zone' or (items[j].kind == 'pad' and part_of(items[j]) != ref) for j in touching): continue   # the stub ended on copper that stays
+            onward = [j for j in touching if wire(j)]
+            if len(onward) == 1: stack.append(onward[0])   # two or more: a junction, the rest of the net stays
+    return removed
+
+def legal(ref, turn, dx, dy, why=None):
+    """the pad shapes at this place, or None (why: a list that gets the reason)"""
+    court = moved(courtyard[ref], ref, turn, dx, dy); why = [] if why is None else why
+    if inside is not None and not court.within(inside): why.append('courtyard outside the board'); return None
+    for j in court_tree.query(court):
+        other = court_refs[j]; shape = courtyard[other]
+        if other != ref and side.get(other) == side.get(ref) and court.intersects(shape) and court.intersection(shape).area > 1e-3: why.append(f'courtyard of {other}'); return None
+    geoms = {}
+    for pad in pads_of[ref]:
+        geom = moved(pad.geom, ref, turn, dx, dy); geoms[id(pad)] = geom
+        if any(geom.distance(hole) < HOLE_CLEARANCE - 1e-3 for hole in holes): why.append('a hole'); return None
+        for i in nearby(geom.buffer(largest_clearance + 0.1)):
+            it = items[i]
+            if not it.alive or it.kind == 'keepout' or not set(it.layers) & set(pad.layers) or (it.kind == 'pad' and part_of(it) == ref): continue
+            if it.kind == 'zone' and it.layers[0] in PLANE_LAYERS: continue
+            if pad.net and it.net == pad.net:   # own copper may touch, but a pad is not put down on a via (solder runs into the hole)
+                if it.kind == 'via' and geom.distance(it.geom) < VIA_PAD_GAP - 1e-3: why.append(f'{pad.ref} on a via of its own net'); return None
+                continue
+            need = clearance_of(pad.net, it.net) if pad.net else base_clearance
+            if geom.distance(it.geom) < need - 1e-3: why.append(f'{pad.ref} to {it.kind} {it.ref} [{it.net}] asks {need}, has {geom.distance(it.geom):.2f}'); return None
+    return geoms
+
+def targets_of(ref, waiting):
+    """net -> {layer: copper of the piece of the net with the most pads that stay}; a net with no such piece is left out"""
+    out = {}
+    for net in {pad.net for pad in pads_of[ref] if pad.net}:
+        best, count = None, 0
+        for component in components(net):
+            pads = [items[i] for i in component if items[i].kind == 'pad' and part_of(items[i]) != ref and part_of(items[i]) not in waiting]
+            if len(pads) > count: best, count = component, len(pads)
+        if best is None: continue
+        by_layer = collections.defaultdict(list)
+        for i in best:
+            it = items[i]
+            if it.alive and not (it.kind == 'pad' and part_of(it) == ref) and not (it.kind == 'zone' and it.layers[0] in PLANE_LAYERS):
+                for layer in it.layers: by_layer[layer].append(it.geom)
+        out[net] = ({layer: unary_union(shapes) for layer, shapes in by_layer.items()}, count)
+    return out
+
+def cost_of(ref, geoms, targets, distance):
+    total, links = MOVE_WEIGHT * distance, []
+    for pad in pads_of[ref]:
+        if pad.net not in targets: continue
+        geom = geoms[id(pad)]; by_layer = targets[pad.net][0]
+        same = [by_layer[layer] for layer in pad.layers if layer in by_layer]
+        if same:
+            a, b = min((nearest_points(geom, shape) for shape in same), key=lambda pair: pair[0].distance(pair[1]))
+            length = a.distance(b); free = True
+            if length > 0.05:
+                width = class_width.get(class_of(pad.net), 0.25); link = LineString([a, b]).buffer(width / 2, 4)
+                for other in pads_of[ref]:
+                    if other is not pad and other.net != pad.net and link.distance(geoms[id(other)]) < clearance_of(pad.net, other.net or pad.net) - 1e-3: free = False
+                for i in nearby(link.buffer(largest_clearance + 0.1)):
+                    it = items[i]
+                    if not free: break
+                    if not it.alive or it.kind == 'keepout' or it.net == pad.net or not set(it.layers) & set(pad.layers) or (it.kind == 'pad' and part_of(it) == ref): continue
+                    if it.kind == 'zone' and it.layers[0] in PLANE_LAYERS: continue
+                    if link.distance(it.geom) < clearance_of(pad.net, it.net) - 1e-3: free = False
+            total += length + (0.0 if free else LINK_BLOCKED); links.append((pad.ref, round(length, 2), 'free' if free else 'blocked'))
+        else:
+            length = min(geom.distance(shape) for shape in by_layer.values())
+            total += length + OTHER_SIDE; links.append((pad.ref, round(length, 2), 'other side'))
+    return total, links
+
+order = [entry['ref'] for entry in plan.get('parts', [])]; dead, moves, report = [], {}, []
+# "drop_doubling_tracks_of": [net, ...]: a track of such a net that only doubles its pour (the net keeps every connection without it) is taken out. The pour is
+# the planned path of the current; the extra track of the autorouter beside it can shut the way of a neighbour (12-06: a branch boxed in by such a track).
+doubling = 0
+for net in plan.get('drop_doubling_tracks_of', []):
+    def pieces(): return sorted(sorted(items[i].ref for i in component if items[i].kind == 'pad') for component in components(net))
+    before = pieces()
+    for i, it in enumerate(items):
+        if not it.alive or it.net != net or it.kind not in ('track', 'via') or it.locked: continue
+        it.alive = False; env['rebuild_tree']()
+        if pieces() == before: dead.append(i); doubling += 1
+        else: it.alive = True
+    env['rebuild_tree']()
+for position, entry in enumerate(plan.get('parts', [])):
+    ref = entry['ref']; record = {'ref': ref}; report.append(record)
+    if ref not in courtyard or not pads_of.get(ref) or ref in has_zone or any(pad.through for pad in pads_of[ref]): record['result'] = 'not a plain surface-mount part on this board'; continue
+    waiting = set(order[position + 1:])
+    stripped = strip(ref); env['rebuild_tree']()
+    targets = targets_of(ref, waiting)
+    here = legal(ref, 0, 0.0, 0.0); present = cost_of(ref, here, targets, 0.0) if here else (1e9, [])
+    record.update({'pads': {pad.ref: pad.net for pad in pads_of[ref]}, 'from': list(origin[ref]), 'cost_before': round(present[0], 2) if here else None, 'links_before': present[1], 'nets_waiting': sorted({pad.net for pad in pads_of[ref] if pad.net} - set(targets))})
+    fx, fy, degrees = origin[ref]
+    if 'shift' in entry or 'rotate' in entry:
+        candidates = [(float(entry.get('rotate', 0)), float(entry.get('shift', [0, 0])[0]), float(entry.get('shift', [0, 0])[1]))]
+    else:
+        around = entry.get('around', 'net'); centre = (fx, fy)
+        if isinstance(around, list): centre = (float(around[0]), float(around[1]))
+        elif around != 'net':
+            anchor = next((it for it in items if it.kind == 'pad' and it.ref == around), None)
+            if anchor is not None: centre = (anchor.geom.centroid.x, anchor.geom.centroid.y)
+        elif targets:
+            net = min(targets, key=lambda name: targets[name][1]); body = unary_union([pad.geom for pad in pads_of[ref]])
+            nearest = min((nearest_points(body, shape)[1] for shape in targets[net][0].values()), key=lambda point: point.distance(body)); centre = (nearest.x, nearest.y)
+        radius = float(entry.get('radius', 12.0)); count = int(radius / STEP)
+        turns = entry.get('rotations', [0, 90, 180, 270] if len(pads_of[ref]) > 1 else [0])
+        candidates = [(float(turn), 0.0, 0.0) for turn in turns if turn] + [(float(turn), centre[0] - fx + ix * STEP, centre[1] - fy + iy * STEP) for turn in turns for ix in range(-count, count + 1) for iy in range(-count, count + 1) if math.hypot(ix, iy) * STEP <= radius + 1e-9]
+    def evaluate(candidate):
+        geoms = legal(ref, *candidate)
+        return (cost_of(ref, geoms, targets, math.hypot(candidate[1], candidate[2])), candidate, geoms) if geoms else None
+    scored = sorted(filter(None, map(evaluate, candidates)), key=lambda result: result[0][0])
+    if scored and 'shift' not in entry and 'rotate' not in entry:   # finer steps around the best three coarse places
+        fine = [(turn, dx + ix * FINE, dy + iy * FINE) for (_, (turn, dx, dy), _) in scored[:3] for ix in range(-4, 5) for iy in range(-4, 5) if ix or iy]
+        scored = sorted(scored[:3] + list(filter(None, map(evaluate, fine))), key=lambda result: result[0][0])
+    record['legal_places'] = len(scored)
+    if not scored and len(candidates) == 1: why = []; legal(ref, *candidates[0], why); record['not_legal_because'] = why
+    if not scored or (here and scored[0][0][0] > present[0] - max(2.0, 0.25 * present[0]) and 'shift' not in entry and 'rotate' not in entry and not entry.get('force')):   # a move must pay: a quarter of the cost at least
+        for i in stripped: items[i].alive = True   # the part stays: its tracks stay too
+        env['rebuild_tree'](); record['result'] = 'stays (no legal place is better)'; continue
+    (cost, links), (turn, dx, dy), geoms = scored[0]
+    for pad in pads_of[ref]: pad.geom = geoms[id(pad)]
+    courtyard[ref] = moved(courtyard[ref], ref, turn, dx, dy); dead += stripped; court_tree = STRtree([courtyard[r] for r in court_refs])
+    moves[ref] = (round(fx + dx, 4), round(fy + dy, 4), turn); origin[ref] = (fx + dx, fy + dy, degrees)   # the pads are already turned: a later look at this part turns from here
+    env['rebuild_tree']()
+    record.update({'result': 'moved', 'to': [round(fx + dx, 3), round(fy + dy, 3), (degrees + turn) % 360], 'moved_mm': round(math.hypot(dx, dy), 2), 'turned': turn, 'cost_after': round(cost, 2),
+                   'links_after': links, 'tracks_and_vias_taken_out': len(stripped)})
+
+# ---- write: the dead tracks / vias go, the moved footprints get their new place (and, when turned, every angle inside them)
+text = open(board_path, encoding='utf-8').read()
+def block_end(start):
+    depth, index = 0, start
+    while True:
+        if text[index] == '(': depth += 1
+        elif text[index] == ')':
+            depth -= 1
+            if depth == 0: return index + 1
+        index += 1
+dead_ids = {items[i].uuid for i in dead if items[i].uuid}; pieces, cursor, taken, rewritten = [], 0, 0, 0
+def turn_angles(block, turn):
+    def one(match):
+        angle = (float(match.group(3) or 0.0) + turn) % 360
+        return '(at %s %s%s)' % (match.group(1), match.group(2), '' if abs(angle) < 1e-9 else ' %g' % angle)
+    return re.sub(r'\(at ([-\d.]+) ([-\d.]+)(?: ([-\d.]+))?\)', one, block)
+for match in re.finditer(r'\n\t\((segment|via|arc|footprint)[ \n]', text):
+    start = match.start() + 2
+    if start < cursor: continue
+    end = block_end(start); block = text[start:end]
+    if match.group(1) == 'footprint':
+        reference = re.search(r'\(property "Reference" "([^"]*)"', block)
+        if not reference or reference.group(1) not in moves: continue
+        at = re.search(r'\(at ([-\d.]+) ([-\d.]+)(?: ([-\d.]+))?\)', block)
+        x, y, turn = moves[reference.group(1)]; angle = (float(at.group(3) or 0.0) + turn) % 360
+        rest = turn_angles(block[at.end():], turn) if turn else block[at.end():]
+        block = block[:at.start()] + '(at %s %s%s)' % (x, y, '' if abs(angle) < 1e-9 else ' %g' % angle) + rest
+        pieces.append(text[cursor:start]); pieces.append(block); cursor = end; rewritten += 1
+    else:
+        uuid = re.search(r'\(uuid "?([-0-9a-f]+)"?\)', block)
+        if uuid and uuid.group(1) in dead_ids: pieces.append(text[cursor:match.start()]); cursor = end; taken += 1
+pieces.append(text[cursor:]); text = ''.join(pieces)
+open(out_path, 'w', encoding='utf-8').write(text)
+
+if '--verify' in args and moves:   # read the written board again with the same parser: every pad of a moved part must have the planned place and shape
+    again = {'__file__': router, '__name__': 'replace_parts_check'}
+    sys.argv = [router, out_path, os.devnull, '--pro', option('--pro', board_path.rsplit('.', 1)[0] + '.kicad_pro'), '--matrix', option('--matrix', board_path.rsplit('.', 1)[0] + '.clearance_matrix.json')]
+    exec(compile(source.split('\ntransaction = 0')[0], router, 'exec'), again); sys.argv = saved
+    worst = 0.0
+    for it in again['items']:
+        if it.kind == 'pad' and part_of(it) in moves:
+            worst = max(worst, min(it.geom.symmetric_difference(pad.geom).area for pad in pads_of[part_of(it)] if pad.ref == it.ref))
+    print('verify: largest area by which a written pad differs from its planned shape %.4f mm2' % worst)
+    if worst > 0.02: print('verify FAILED'); sys.exit(1)
+if report_path: json.dump(report, open(report_path, 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
+print('replace parts: asked %d; moved %d; stay %d; tracks that only doubled a pour %d; tracks and vias taken out %d (of %d planned); footprints rewritten %d; largest move %.1f mm'
+      % (len(report), len(moves), len(report) - len(moves), doubling, taken, len(dead_ids), rewritten, max((r.get('moved_mm', 0.0) for r in report), default=0.0)))

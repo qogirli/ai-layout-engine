@@ -49,6 +49,14 @@ cp "$board" "stage2_kicad/$current.kicad_pcb"
 $KICAD_PYTHON stage2_kicad/stage2c_rules.py "stage2_kicad/$current.kicad_pcb" > "$out/rules.log" 2>&1
 refill "$current"
 echo "== before the completion step" >> "$out/drc_summary.txt"; drc_summary "logs/drc_$current.json" | tee -a "$out/drc_summary.txt"
+# local re-place before the joints (REPLACE_PLAN: a plan file of the data repository): parts whose pads cannot reach their nets where they stand
+if [ -n "${REPLACE_PLAN:-}" ] && [ -f "$REPLACE_PLAN" ]; then
+    $PY "$pipeline_dir/replace_parts.py" "stage2_kicad/$current.kicad_pcb" "stage2_kicad/$current.moved.kicad_pcb" --plan "$REPLACE_PLAN" --drc "logs/drc_$current.json" \
+        --pro "stage2_kicad/$current.kicad_pro" --matrix "stage2_kicad/$current.clearance_matrix.json" --report "$out/replace_parts.json" --verify > "$out/replace_parts.log" 2>&1 \
+        && mv "stage2_kicad/$current.moved.kicad_pcb" "stage2_kicad/$current.kicad_pcb"
+    note "$(grep '^replace parts:' "$out/replace_parts.log" | tail -1) $(grep -c 'verify FAILED' "$out/replace_parts.log") verify failures"
+    refill "$current"
+fi
 note "start: $(open_count "$current") open connections"
 for round in $(seq 1 "$rounds"); do
     next=${name}_rescue$round

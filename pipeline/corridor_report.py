@@ -28,6 +28,7 @@ from shapely.ops import unary_union, nearest_points
 items, components, Window, class_of, class_width, clearance_of, rippable, nearby, describe = (env[k] for k in ('items', 'components', 'Window', 'class_of', 'class_width', 'clearance_of', 'rippable', 'nearby', 'describe'))
 COPPER, OUTER, PLANE_LAYERS, HIGH_VOLTAGE, largest_clearance = (env[k] for k in ('COPPER', 'OUTER', 'PLANE_LAYERS', 'HIGH_VOLTAGE', 'largest_clearance'))
 env['rebuild_tree'](); env['MAX_CELLS'] = 10 ** 9
+env['transaction'] = 1   # as in the joints of the router: the tracks of the board that may be ripped are no fixed blockers
 BLOCKED, RIPPABLE, FREE, LAYER_CHANGE = 400, 30, 10, 60
 lines, joints, doors_total, shut_by = [], 0, 0, collections.Counter()
 

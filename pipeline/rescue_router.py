@@ -132,6 +132,7 @@ for name, parent_class in matrix_json.get('class_parent', {}).items():   # a der
         # the wide tracks of the mains and bus classes stay where they are
         if parent_class in group and not (group is NEVER_RIPPED and class_width.get(name, 9.0) <= RIPPABLE_NODE_WIDTH + 1e-9): group.add(name)
     if parent_class in HIGH_VOLTAGE and name not in matrix_json.get('inner_layer_classes', []): HIGH_VOLTAGE.add(name)   # outer layers only, like the parent
+if os.environ.get('RESCUE_RIP_HIGH_VOLTAGE'): NEVER_RIPPED -= HIGH_VOLTAGE   # a mains / bus track may be taken out too: it comes back (re-joined) or the step is undone; a track that only doubles a pour stays out
 STRICT_CLASSES |= {name for names in PREFERRED for name in names}   # a class with a preferred distance: its joints try that distance first, then the middle level, then the rule value
 largest_clearance = max(list(pair_clearance.values()) + list(PREFERRED.values()) + [base_clearance])
 project_edge = float(pro.get('board', {}).get('design_settings', {}).get('rules', {}).get('min_copper_edge_clearance') or EDGE_CLEARANCE)
