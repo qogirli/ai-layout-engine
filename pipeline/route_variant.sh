@@ -103,4 +103,8 @@ $PY "$pipeline_dir/fill_compare.py" "$out/${tname}_routed_filled.kicad_pcb" "sta
 note "$(head -1 "$out/fill_compare.txt" 2>/dev/null)"
 $PY stage3_pi/dc_pi_sim.py "stage2_kicad/${tname}_drufill.kicad_pcb" "$out/pi_dru" > "$out/pi_dru.log" 2>&1
 rm -f "$out/${tname}_routed_filled.kicad_pcb"
+# pictures of the board with the pours as the rule-aware filler cuts them (filled_*.png). 12-06 finding (10:2 run c1): fill_zones.py (python) already reads the
+# project's .kicad_dru, so python fill and kicad-cli fill agree and pi/ is rule-aware; but the pictures routed_*.png come from the board as imported from the router,
+# whose pours were filled before the project rules were next to it (0.2 mm clearance only), so they show pours that the real fill cuts back.
+render_board "stage2_kicad/${tname}_drufill.kicad_pcb" filled
 note "power-integrity simulation on the rule-aware fill done"
