@@ -536,7 +536,7 @@ def debug_picture(window, name, width, relax):
 def attempts_for(cls, class_w, pour_to_pour, depth):
     """(width, base clearance relaxation, strict distances, vias, rip-up) in the order they are tried"""
     high = cls in HIGH_VOLTAGE; may_rip = depth < MAX_DEPTH
-    floor = HIGH_VOLTAGE_WIDTH_FLOOR if high else POWER_WIDTH_FLOOR if cls in POWER_CLASSES else WIDTH_FLOOR
+    floor = min(class_w, HIGH_VOLTAGE_WIDTH_FLOOR if high else POWER_WIDTH_FLOOR if cls in POWER_CLASSES else WIDTH_FLOOR)   # a class may be narrower than the floor of its group
     modes = (True, False) if cls in STRICT_CLASSES else (False,)
     if pour_to_pour:
         widths = [w for w in POUR_BRIDGE_WIDTHS if w >= class_w - 1e-9] or [class_w]
@@ -668,11 +668,12 @@ report = {'nets': {}, 'repairs': [], 'summary': {}}
 # connections back): (a) the clearance errors of the DRC file, (b) protective-earth copper closer to the primary side than its safety distance (the
 # autorouter only knew the matrix of the stage-1 rule set, which has no row for earth against the low-voltage and the Default class)
 REPAIR_TYPES = {'clearance', 'shorting_items', 'tracks_crossing', 'hole_clearance'}
-violating = collections.defaultdict(set)
+violating = collections.defaultdict(set); dangling = set()
 transaction += 1   # the items of the board belong to step 0: from here on they may be taken out
 if drc_path and os.path.exists(drc_path):
     by_uuid = {it.uuid: index for index, it in enumerate(items) if it.uuid}
     for violation in json.load(open(drc_path, encoding='utf-8')).get('violations', []):
+        if violation.get('type') == 'track_dangling': dangling |= {entry.get('uuid') for entry in violation.get('items', [])}
         if violation.get('type') not in REPAIR_TYPES: continue
         found = [by_uuid[entry['uuid']] for entry in violation.get('items', []) if entry.get('uuid') in by_uuid]
         found = sorted((index for index in found if rippable(items[index])), key=lambda index: items[index].kind != 'via')   # the via rather than the track
@@ -743,6 +744,7 @@ for net in sorted(touched):
 open_after = sum(len(components(net)) - 1 for net, count in order)
 
 # ---- write the board: ripped tracks / vias out, new ones in
+tiny_segments &= dangling   # a zero-length track stays unless the checker calls it a loose end (the autorouter writes one on a via in a pad)
 gone = {items[i].uuid for i in range(original_count) if not items[i].alive and items[i].uuid} | tiny_segments
 def keep_block(match):
     found = re.search(r'\(uuid "([^"]+)"\)', match.group(0))

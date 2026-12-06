@@ -5,6 +5,8 @@ A connection is an edge of the minimum spanning tree over the pads of one net, m
   C13  signal connections: <= 2 vias; trunk nets (rules/power_trunks.json): every locked via cluster written by apply_trunks.py
        holds 9 vias (3 x 3 array); other vias on trunk nets are branch vias to low-current pads and are only counted.
 Pads that are joined through zones (ground planes, trunk pours) and not by tracks have no measurable length: counted, not judged.
+Low-speed nets that are not critical (rules/net_importance.json of the data repository, "low_speed": nets, detour_ratio, detour_extra_mm, max_vias) are judged
+with their own, wider limits (qogir 12-06: a very low-speed, unimportant digital line may be long); what only passes because of that is counted separately.
 usage: python check_routing.py routed.kicad_pcb out.json [more nets to skip, comma list]"""
 import sys, os, json, math, heapq, collections
 here = os.path.dirname(os.path.abspath(__file__))
@@ -16,6 +18,11 @@ extra_skip = set(sys.argv[3].split(',')) if len(sys.argv) > 3 and sys.argv[3] el
 spec = json.load(open(os.path.join(here, '../rules/power_trunks.json'), encoding='utf-8'))
 TRUNK_NETS = {t['net'] for t in spec['trunks']}
 DETOUR_RATIO, DETOUR_EXTRA_MM, SIGNAL_VIAS, ARRAY_VIAS, CLUSTER_MM = 1.5, 5.0, 2, 9, 3.0
+importance_path = os.path.join(here, '../rules/net_importance.json')
+low_speed = json.load(open(importance_path, encoding='utf-8')).get('low_speed', {}) if os.path.exists(importance_path) else {}
+LOW_SPEED_NETS = set(low_speed.get('nets', []))
+LOW_SPEED_LIMITS = (float(low_speed.get('detour_ratio', 3.0)), float(low_speed.get('detour_extra_mm', 25.0)), int(low_speed.get('max_vias', 6)))
+relaxed = {'c12': [], 'c13': []}   # passes only with the low-speed limits
 root = parse(open(board_path, encoding='utf-8').read())
 
 def net_name(node):
@@ -58,6 +65,16 @@ for net, items in sorted(by_net.items()):
     for s in items['segments']:
         u, v = key(s['layer'], s['a']), key(s['layer'], s['b']); link(u, v, math.dist(s['a'], s['b']))
         ends += [(s['layer'], s['a'], u), (s['layer'], s['b'], v)]
+    # a track end that lies on the body of another track (T junction, or two ends that do not share the exact point): joined to both ends of that track
+    for layer, point, end in ends:
+        for s in items['segments']:
+            if s['layer'] != layer: continue
+            u, v = key(layer, s['a']), key(layer, s['b'])
+            if end in (u, v): continue
+            (ax, ay), (bx, by) = s['a'], s['b']; dx, dy = bx - ax, by - ay; span = dx * dx + dy * dy
+            t = max(0.0, min(1.0, ((point[0] - ax) * dx + (point[1] - ay) * dy) / span)) if span > 0 else 0.0
+            foot = (ax + t * dx, ay + t * dy)
+            if math.dist(point, foot) <= s['width'] / 2 + 0.01: link(end, u, math.dist(foot, s['a'])); link(end, v, math.dist(foot, s['b']))
     via_nodes = []
     for i, v in enumerate(items['vias']):
         node = ('via', i); via_nodes.append(node)
@@ -68,6 +85,8 @@ for net, items in sorted(by_net.items()):
         node = ('pad', i); pad_nodes.append(node)
         for layer, point, end in ends:
             if layer in p['layers'] and math.dist(point, (p['x'], p['y'])) <= p['reach'] + 0.01: link(node, end, 0.0)
+        for j, v in enumerate(items['vias']):   # via in the pad
+            if math.dist((v['x'], v['y']), (p['x'], p['y'])) <= p['reach'] + 0.01: link(node, ('via', j), 0.0)
     # shortest paths from every pad that touches copper
     touching = [n for n in pad_nodes if graph.get(n)]
     unjudged += len(pad_nodes) - len(touching)
@@ -102,8 +121,11 @@ for net, items in sorted(by_net.items()):
         row = dict(net=net, a=f"{pa['ref']}.{pa['num']}", b=f"{pb['ref']}.{pb['num']}", length_mm=round(length, 2), manhattan_mm=round(manhattan, 2),
                    ratio=round(length / manhattan, 2) if manhattan > 0.01 else None, vias=count)
         connections.append(row)
-        if manhattan > 0.01 and length > DETOUR_RATIO * manhattan and length - manhattan > DETOUR_EXTRA_MM: violations['c12'].append(row)
-        if net not in TRUNK_NETS and count > SIGNAL_VIAS: violations['c13'].append(row)
+        ratio_limit, extra_limit, via_limit = LOW_SPEED_LIMITS if net in LOW_SPEED_NETS else (DETOUR_RATIO, DETOUR_EXTRA_MM, SIGNAL_VIAS)
+        if manhattan > 0.01 and length > ratio_limit * manhattan and length - manhattan > extra_limit: violations['c12'].append(row)
+        elif manhattan > 0.01 and length > DETOUR_RATIO * manhattan and length - manhattan > DETOUR_EXTRA_MM: relaxed['c12'].append(row)
+        if net not in TRUNK_NETS and count > via_limit: violations['c13'].append(row)
+        elif net not in TRUNK_NETS and count > SIGNAL_VIAS: relaxed['c13'].append(row)
     nets_done += 1
 
 # trunk nets: locked via clusters must be full 3 x 3 arrays; unlocked vias are branch vias
@@ -129,8 +151,9 @@ for s in segments:
 r2_rows = [dict(net=n, layer=l, length_mm=round(v, 1)) for (n, l), v in sorted(r2.items())]
 summary = dict(nets_measured=nets_done, connections=len(connections), pads_joined_only_by_zones_or_untouched=unjudged, r2_inner_layer_tracks=r2_rows,
                c12_violations=len(violations['c12']), c13_signal_violations=len(violations['c13']), trunk_array_problems=len(array_problems),
+               c12_passed_as_low_speed=len(relaxed['c12']), c13_passed_as_low_speed=len(relaxed['c13']), low_speed_nets=len(LOW_SPEED_NETS),
                trunk_branch_vias={n: c for n, c in sorted(branch_vias.items()) if c}, skipped_zone_nets=sorted(skip & set(by_net)))
-json.dump(dict(summary=summary, violations=violations, array_problems=array_problems, connections=connections), open(out_path, 'w'), indent=1)
+json.dump(dict(summary=summary, violations=violations, passed_as_low_speed=relaxed, array_problems=array_problems, connections=connections), open(out_path, 'w'), indent=1)
 print(json.dumps(summary))
 for row in sorted(violations['c12'], key=lambda r: -(r['length_mm'] - r['manhattan_mm']))[:8]: print('  C12', row)
 for row in violations['c13'][:8]: print('  C13', row)
