@@ -141,7 +141,8 @@ if inset_mm >= 0:
             inner = pour.buffer(-inset_mm).simplify(0.02)
             parts = [inner] if inner.geom_type == 'Polygon' else list(getattr(inner, 'geoms', []))
             pour_count += 1
-            layer_token = f'"{copper_layer_names[layer_match.group(1)]}"'
+            layer_token = copper_layer_names[layer_match.group(1)]   # as the DSN writes it: layer_names keep their quotes ("Top Layer"); a second pair of quotes made Freerouting skip every keepout (run 47617100859)
+            if layer_token not in layer_names: raise ValueError(f'layer token {layer_token} is not one of the DSN layers {layer_names}')
             for part in parts:
                 if part.geom_type != 'Polygon' or part.area < 0.5:
                     tiny_parts += 1; continue
