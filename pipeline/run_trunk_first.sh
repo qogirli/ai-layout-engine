@@ -9,13 +9,15 @@
 set -u
 pipeline_dir=$(cd "$(dirname "$0")" && pwd)
 data=$(cd "$1" && pwd); variant=$2
-resume=${RESUME_FROM:-}; case "$variant" in *:resume) resume=feedback; variant=${variant%:resume};; esac   # "10:3:resume" = variant 10:3 from the feedback step on
+resume=${RESUME_FROM:-}; case "$variant" in *:resume) resume=feedback; variant=${variant%:resume};; *:tail) resume=tail; variant=${variant%:tail};; esac   # "10:3:resume" = variant 10:3 from the feedback step on; "10:3:tail" = only the CP15 board and its trunks (the full placement is kept)
 tag=${variant/:/_}
 PY=${PY:-python3}; export KICAD_PYTHON=${KICAD_PYTHON:-$PY} PYTHONUTF8=1 PYTHONUNBUFFERED=1
 out=$data/results/stage3/CP15/variant_$tag; work=$out/trunk_first; status=$out/status.txt; progress_path=results/stage3/CP15/variant_$tag
 # resume (RESUME_FROM=feedback or a variant written "10:3:resume"): the trunk-first loop of this variant is already in the variant folder
 # (hv_trunks_final.json ...): skip the variant check and the loop, redo everything from the feedback step on (after a change in the full placement)
-if [ -n "$resume" ]; then
+if [ "$resume" = tail ]; then
+    rm -f "$out"/trunks_CP15* "$out"/cand_CP15_* "$out"/build_CP15.log "$data"/stage2_kicad/cand_CP15_$tag.kicad_pcb
+elif [ -n "$resume" ]; then
     rm -f "$out"/plan23_* "$out"/precheck* "$out"/trunks_CP15* "$out"/cand_CP15_* "$out"/diagnose.log "$out"/build_CP15.log "$out"/feedback.log; rm -rf "$out/infeasible"
 else
     rm -rf "$out"
@@ -32,6 +34,23 @@ prune() {
 trap prune EXIT
 
 source "$pipeline_dir/common.sh"
+
+# the CP15 board from the finished full placement (apply + layers + rules + planes + DRC), then the trunk router on it
+tail_steps() {
+    build_candidate "$out/plan23_sequential.json" "CP15_$tag" "$out/plan23_floorplan.json" > "$out/build_CP15.log" 2>&1
+    cp "$data/stage2_kicad/cand_CP15_$tag.kicad_pcb" "$data/logs/drc_CP15_${tag}_place.json" "$out/" 2>/dev/null
+    note "CP15 built, DRC done"
+    cd "$data/stage3_pi"
+    TRUNK_ITER=30 $PY power_trunks.py "$data/stage2_kicad/cand_CP15_$tag.kicad_pcb" "$out/plan23_floorplan.json" "$out/trunks_CP15.json" > "$out/trunks_CP15.log" 2>&1
+    note "trunks on CP15 finished"
+}
+if [ "$resume" = tail ]; then
+    note "start variant $variant (tail only: CP15 board and trunks from the finished full placement)"
+    if ! $PY -c "import json,sys; sys.exit(0 if not json.load(open(sys.argv[1])).get('failed_zones') else 1)" "$out/plan23_sequential.json" 2>/dev/null; then
+        note "cannot resume at the tail: no finished full placement (plan23_sequential.json missing or with failed zones)"; exit 0
+    fi
+    tail_steps; exit 0
+fi
 
 if [ -n "$resume" ]; then
     note "start variant $variant (resumed at $resume, loop result reused)"
@@ -112,9 +131,4 @@ if ! $PY -c "import json,sys; sys.exit(0 if not json.load(open(sys.argv[1])).get
     exit 0
 fi
 
-build_candidate "$out/plan23_sequential.json" "CP15_$tag" "$out/plan23_floorplan.json" > "$out/build_CP15.log" 2>&1
-cp "stage2_kicad/cand_CP15_$tag.kicad_pcb" "logs/drc_CP15_${tag}_place.json" "$out/" 2>/dev/null
-note "CP15 built, DRC done"
-cd "$data/stage3_pi"
-TRUNK_ITER=30 $PY power_trunks.py "$data/stage2_kicad/cand_CP15_$tag.kicad_pcb" "$out/plan23_floorplan.json" "$out/trunks_CP15.json" > "$out/trunks_CP15.log" 2>&1
-note "trunks on CP15 finished"
+tail_steps
