@@ -47,6 +47,8 @@ for switch in "${switches[@]}"; do
         rescue_first)                                                 # the zone is hard: a 10 s try, then the objective-free rescue solve, then the improvement (as rescue_first_zones in the floorplan)
             extra_patch=$($PY -c "import json,sys; d=json.loads(sys.argv[1]); d['rescue_first_zones']=[sys.argv[2]]; print(json.dumps(d))" "$extra_patch" "$zone") ;;
         near) export NEAR_OBSTACLE_MM=${NEAR_OBSTACLE_MM:-6.5} ;;     # parts of the neighbour zones within 6.5 mm outside this zone are obstacles too (clearance across the zone boundary)
+        t2chain)                                                      # the voltage-transformer clamp D3 and burden resistor R48 (pairs of 8 mm to T2.1) are placed with T2 in this zone, not 70-140 mm away in Z2
+            extra_patch=$($PY -c "import json,sys; d=json.loads(sys.argv[1]); d['zone_override']=dict(json.load(open(sys.argv[3])).get('zone_override', {}), **{r: sys.argv[2] for r in ('T2', 'D3', 'R48')}); print(json.dumps(d))" "$extra_patch" "$zone" "$out/floorplan.json") ;;
         real) feasibility=0 ;;                                        # the real objective and the rescue / retry logic of the full placement, not only the first solution
         plan_keys)                                                    # the zone settings of the CURRENT base floorplan in the data repo (inset_off_zones, rescue_first_zones, solve_first, borrow)
             extra_patch=$($PY -c "import json,sys; d=json.loads(sys.argv[1]); b=json.load(open(sys.argv[2])); d.update({k: b[k] for k in ('inset_off_zones','rescue_first_zones','solve_first','borrow') if k in b}); print(json.dumps(d))" "$extra_patch" "$data/stage2_cpsat/plan22_floorplan.json") ;;
