@@ -28,7 +28,7 @@ for extension, halo in variants:
         z['Z8_MCU_Analog'] = [[x1, main8[1], main8[2], main8[3]], [main8[0], bottom + extension + 5.0, x1, main8[3]]]
         for r in ('RL1', 'R89'):
             if r in f.get('regions', {}): f['regions'][r] = [x0, top + extension, x1, f['regions'][r][3] + extension]
-        f['escape_halo_mm'] = {'J7': halo, 'J6': halo}
+        f['escape_halo_mm'] = dict(f.get('escape_halo_mm') or {}, J7=halo, J6=halo)   # halos of the base floorplan stay (12-06: U1 in the MCU zone)
         f['_doc_input_enlargement'] = (f'pick_floorplan.py: input zone Z1 + {extension} mm down its left column, heater Z2 shifted '
                                        f'{extension} mm down, MCU Z8 gives the strip under the heater; escape halo {halo} mm around J7 / J6')
         trial = os.path.join(work, f'trial_{extension:g}_{halo:g}.json'); json.dump(f, open(trial, 'w'), indent=1)
