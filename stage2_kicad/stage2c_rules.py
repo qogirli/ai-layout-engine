@@ -3,9 +3,12 @@
 Clearances follow the stage-1 Altium rule set (reports/rules_dump.txt) as a matrix between
 classes, instead of KiCad's "largest of the two classes" rule, so that a divider resistor's
 middle node (no class in Altium) is not pushed 3 mm away from its own mains pad.
-Track widths are a routing-trial deviation: Mains / PE / bus use 2.0 mm (stage 1 asks
-3.0 / 2.5 / 2.5 mm minimum) because Freerouting cannot neck down into 5.08 mm-pitch pins;
-stage 3 widens those paths with copper pours.
+Track widths are a routing-trial deviation: Mains / PE / bus used 2.0 mm (stage 1 asks
+3.0 / 2.5 / 2.5 mm minimum) because Freerouting cannot neck down into 5.08 mm-pitch pins; the
+high-current paths are copper pours (apply_trunks) since stage 3, so Freerouting only lays the
+BRANCHES of these nets (low-current pads of bleeders, snubbers, dividers, test points): 0.6 mm
+since 12-06 (10:3 route run 47609306686: 37 of 88 unrouted connections were such branches, a
+2.0 mm track with 3 mm clearance needs an 8 mm wide corridor).
 
 Writes, next to the board:
   <board>.kicad_pro   net classes (all base clearances 0.2 mm) + exact-name patterns
@@ -27,8 +30,8 @@ for ref, zone in json.loads((here / 'zone_assignments.json').read_text(encoding=
 
 # name: (track width, via diameter, via drill) in mm
 CLASSES = {
-    'Default': (0.25, 0.6, 0.3), 'Mains': (2.0, 1.0, 0.5), 'ProtectiveEarth': (2.0, 1.0, 0.5),
-    'DirectCurrentBus': (2.0, 1.0, 0.5), 'PGND': (1.0, 1.0, 0.5), 'PowerRail': (0.8, 1.0, 0.5),
+    'Default': (0.25, 0.6, 0.3), 'Mains': (0.6, 1.0, 0.5), 'ProtectiveEarth': (0.6, 1.0, 0.5),
+    'DirectCurrentBus': (0.6, 1.0, 0.5), 'PGND': (1.0, 1.0, 0.5), 'PowerRail': (0.8, 1.0, 0.5),
     'LogicRail': (0.5, 1.0, 0.5), 'ShuntKelvin': (0.3, 0.6, 0.3), 'LowVoltageSignal': (0.25, 0.6, 0.3),
     'IsolatedSecondary': (0.25, 0.6, 0.3), 'IsolationBridge': (0.25, 0.6, 0.3),
 }
