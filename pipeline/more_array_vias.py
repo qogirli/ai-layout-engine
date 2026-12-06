@@ -17,9 +17,10 @@ would simply set more vias beside the array. This step does that:
     the pads of its own net (no via in a pad) and the board edge, and does not cut a plane of an inner layer in two. A place that needs new copper
     on every layer and has one neighbour is taken only if the place beside it can take a via too (no single via sticking out of the block).
   - an array stands where the pours of two layers end on each other, so a via beside it lies in the pour of one layer at most. On a layer where it
-    does not, the OUTLINE of the pour is extended over the new via (a solid patch as wide as the array pitch, with the distances of a pour to the
-    copper and the pours of other nets); where the net has no pour on that layer (a wide track feeds the group) or a patch finds no room, a track
-    of the via width ties the via to its neighbour, on one layer at most.
+    does not, the OUTLINE of the pour is extended over the new via: a solid patch as wide as the array pitch that gives way where copper or a pour
+    of another net is nearer than the distance of a pour to it. Where the net has no pour on that layer (a wide track feeds the group) or the
+    patch cannot cover the via (a low-voltage net next to other copper: the clearance of a pour is larger than that of a track), a track of the
+    via width ties the via to its neighbour, on one layer at most.
 The filler of KiCad then fills the extended outlines and cuts the planes around the new vias; the check after the refill says whether everything is
 still connected.
 """
@@ -46,7 +47,7 @@ def load(path):
 
 
 env = load(board_path)
-from shapely.geometry import Point, LineString
+from shapely.geometry import Point, LineString, Polygon
 from shapely.ops import unary_union
 items, clearance_of, outline, holes, nearby, zone_outlines = (env[k] for k in ('items', 'clearance_of', 'outline', 'holes', 'nearby', 'zone_outlines'))
 COPPER, PLANE_LAYERS, HOLE_CLEARANCE, VIA_PAD_GAP, largest_clearance, base_clearance = (env[k] for k in ('COPPER', 'PLANE_LAYERS', 'HOLE_CLEARANCE', 'VIA_PAD_GAP', 'largest_clearance', 'base_clearance'))
@@ -131,39 +132,10 @@ def foreign_free(net, shape, layers, floor=0.2):
     return all(shape.distance(hole) >= HOLE_CLEARANCE + MARGIN for hole in holes) and (inside is None or shape.within(inside))
 
 
-def patch_of(net, layer, point, neighbours):
-    """the outline of a pour of the net on the layer, extended over a new via and the way to its neighbours: (index of the pour, new outline, patch) or None"""
-    fat = unary_union([Point(point).buffer(VIA / 2 + PATCH, 16)] + [LineString([point, other]).buffer(VIA / 2 + PATCH, 8) for other in neighbours])
-    best = None
-    for index, entry in enumerate(zone_outlines):
-        if entry[0] != net or entry[2] != layer or not entry[1] or key_count[(entry[1], entry[2])] != 1 or not pending[index].intersects(fat): continue
-        if best is None or pending[index].intersection(fat).area > pending[best].intersection(fat).area: best = index
-    if best is None: return None
-    extra = fat.difference(pending[best])
-    if not foreign_free(net, extra, {layer}, zone_outlines[best][4]): refuse('patch too close to other copper on ' + layer); return None
-    if not others_clear(net, best, extra, layer): refuse('patch too close to another pour on ' + layer); return None
-    local = pending[best].intersection(fat.buffer(1.0, 8)).union(fat)
-    shape = pending[best].union(local.buffer(CLOSE, 8).buffer(-CLOSE, 8))   # no slit between the patch and the outline
-    if shape.geom_type != 'Polygon' or shape.interiors or not shape.is_valid: refuse('patched outline not simple'); return None
-    return best, shape.simplify(0.005), fat
-
-
-def others_clear(net, best, extra, layer):
-    """new copper of a pour keeps away from the outlines of the other pours of its layer (two pours of one net must not overlap either)"""
-    for index, entry in enumerate(zone_outlines):
-        if index == best or entry[2] != layer: continue
-        if extra.distance(pending[index]) < (OWN_GAP if entry[0] == net else max(clearance_of(net, entry[0], True), zone_outlines[best][4], entry[4]) + MARGIN): return False
-    return True
-
-
-def smoothen(index, fats):
-    """the patches of a pour are bumps on its outline: the corners between them and the outline are filled (rounded with the array pitch) where the copper
-    and the pours of other nets leave room, so that the outline is one smooth shape again"""
-    net, name, layer, _, zone_clearance = zone_outlines[index][:5]; region = unary_union(fats); near = region.buffer(3 * SMOOTH, 8)
-    local = pending[index].intersection(region.buffer(2 * SMOOTH, 8)).union(region)
-    gain = local.buffer(SMOOTH, 8).buffer(-SMOOTH, 8).difference(pending[index])
-    if gain.is_empty: return
-    cut = []
+def forbidden(index, near):
+    """where the pour may not grow near a place: the copper and the pours of other nets widened by the preferred distance of the two classes (at least
+    the clearance of the pour), the other pours of its own net (two pours of one net must not overlap), holes, keepout areas"""
+    net, name, layer, _, zone_clearance = zone_outlines[index][:5]; cut = []
     for other in nearby(near.buffer(largest_clearance + zone_clearance)):
         it = items[other]
         if not it.alive or layer not in it.layers or it.net == net or (it.kind == 'zone' and it.layers[0] in PLANE_LAYERS): continue
@@ -173,7 +145,41 @@ def smoothen(index, fats):
         if other != index and entry[2] == layer and pending[other].distance(near) < largest_clearance + 1.0:
             cut.append(pending[other].buffer(OWN_GAP if entry[0] == net else max(clearance_of(net, entry[0], True), zone_clearance, entry[4]) + MARGIN, 8))
     cut += [hole.buffer(max(HOLE_CLEARANCE, zone_clearance) + MARGIN, 8) for hole in holes if hole.distance(near) < 3.0]
-    if cut: gain = gain.difference(unary_union(cut))
+    return unary_union(cut) if cut else None
+
+
+def patch_of(net, layer, point, neighbours):
+    """the outline of a pour of the net on the layer, extended over a new via and the way to its neighbours: (index of the pour, new outline, patch) or None.
+    The patch is as wide as the array pitch where there is room and gives way where copper of another net is nearer (the via itself keeps its distances)"""
+    disc = Point(point).buffer(VIA / 2, 16)
+    fat = unary_union([Point(point).buffer(VIA / 2 + PATCH, 16)] + [LineString([point, other]).buffer(VIA / 2 + PATCH, 8) for other in neighbours])
+    best = None
+    for index, entry in enumerate(zone_outlines):
+        if entry[0] != net or entry[2] != layer or not entry[1] or key_count[(entry[1], entry[2])] != 1 or not pending[index].intersects(fat): continue
+        if best is None or pending[index].intersection(fat).area > pending[best].intersection(fat).area: best = index
+    if best is None: return None
+    block = forbidden(best, fat.buffer(1.0))
+    local = pending[best].intersection(fat.buffer(1.0, 8)).union(fat)
+    gain = local.buffer(CLOSE, 8).buffer(-CLOSE, 8).difference(pending[best])   # with the slit between the patch and the outline
+    if block is not None: gain = gain.difference(block)
+    if inside is not None: gain = gain.intersection(inside)
+    pieces = [piece for piece in polygons(pending[best].union(gain)) if piece.intersects(pending[best])]
+    shape = max(pieces, key=lambda piece: piece.area) if pieces else pending[best]
+    if shape.interiors and sum(Polygon(ring).area for ring in shape.interiors) < 0.05: shape = Polygon(shape.exterior)   # a hairline left between patch and outline
+    if not shape.buffer(0.02).contains(disc): refuse('no room for a patch on ' + layer); return None
+    if shape.interiors or not shape.is_valid or not shape.buffer(0.01).contains(pending[best]): refuse('patched outline not simple'); return None
+    return best, shape.simplify(0.005), shape.difference(pending[best]).union(disc)
+
+
+def smoothen(index, fats):
+    """the patches of a pour are bumps on its outline: the corners between them and the outline are filled (rounded with the array pitch) where the copper
+    and the pours of other nets leave room, so that the outline is one smooth shape again"""
+    net, name, layer, _, zone_clearance = zone_outlines[index][:5]; region = unary_union(fats); near = region.buffer(3 * SMOOTH, 8)
+    local = pending[index].intersection(region.buffer(2 * SMOOTH, 8)).union(region)
+    gain = local.buffer(SMOOTH, 8).buffer(-SMOOTH, 8).difference(pending[index])
+    if gain.is_empty: return
+    block = forbidden(index, near)
+    if block is not None: gain = gain.difference(block)
     if inside is not None: gain = gain.intersection(inside)
     gain = gain.buffer(-0.15, 8).buffer(0.15, 8)   # no slivers
     pieces = [piece for piece in polygons(pending[index].union(gain)) if piece.intersects(pending[index])]
