@@ -70,6 +70,7 @@ WINDOW_MARGINS = [8.0, 25.0, 400.0]   # around the closest points of the two com
 MAX_CELLS = 6_500_000
 MAX_EXPANSIONS = 6_000_000
 TIME_LIMIT = float(os.environ.get('RESCUE_TIME_LIMIT') or 3000)
+REJOIN_MARGINS = int(os.environ.get('RESCUE_REJOIN_MARGINS') or 1)   # how many of the window margins a ripped net may use to come back (12-06: with one, a detour of more than 8 mm was 'could not be joined again')
 VERBOSE = bool(os.environ.get('RESCUE_VERBOSE'))
 
 
@@ -660,8 +661,9 @@ def attempts_for(cls, class_w, pour_to_pour, depth, net=None):
             out += [(w, 0.0, strict, True, rip, count) for strict in modes for count in (3, 2) for w in group for rip in ((False, True) if may_rip else (False,))]
         return out
     widths = sorted({round(w, 3) for w in (class_w, class_w * 0.75, class_w * 0.5, 0.2, floor) if floor - 1e-9 <= w <= class_w + 1e-9}, reverse=True)
-    if depth > 0:   # a ripped net is laid again: a short list
-        out = [(widths[0], 0.0, strict, not high, False, 0) for strict in modes] + ([(widths[-1], 0.0, False, not high, False, 0)] if len(widths) > 1 else [])
+    if depth > 0:   # a ripped net is laid again: a short list; a thin node of a divider / snubber chain may change the layer to get back across the track that took its place
+        hop = [(widths[0], 0.0, strict, True, False, 0) for strict in modes] if high and class_w <= RIPPABLE_NODE_WIDTH + 1e-9 else []
+        out = [(widths[0], 0.0, strict, not high, False, 0) for strict in modes] + hop + ([(widths[-1], 0.0, False, not high, False, 0)] if len(widths) > 1 else [])
         return out + ([(widths[0], 0.0, False, not high, True, 0)] if may_rip else [])
     out = []
     for strict in modes:
@@ -705,7 +707,7 @@ def try_joint(net, part_a, part_b, shape_a, shape_b, depth, record):
     plan = attempts_for(cls, class_w, pour_to_pour, depth, net)
     if depth == 0 and not pour_to_pour and cls not in HIGH_VOLTAGE and cls not in POWER_CLASSES and distance <= SHORT_STRETCH: plan.append((SHORT_WIDTH_FLOOR, relax_most, False, True, False, 0))   # a very short stretch: the thinnest track
     widest, narrowest = max(entry[0] for entry in plan), min(entry[0] for entry in plan if entry[0] >= WIDTH_FLOOR - 1e-9)
-    for margin in (WINDOW_MARGINS if depth == 0 else WINDOW_MARGINS[:1]):
+    for margin in (WINDOW_MARGINS if depth == 0 else WINDOW_MARGINS[:REJOIN_MARGINS]):   # a ripped net is laid again inside the small window; REJOIN_MARGINS 2: the middle one too
         if margin == WINDOW_MARGINS[-1] and distance < 15.0 and len(WINDOW_MARGINS) > 2: continue   # the whole board only for a long joint
         for position, (width, relax, strict, use_vias, rip, cluster) in enumerate(plan):
             if time.time() - started > TIME_LIMIT: reasons.append('time limit'); break

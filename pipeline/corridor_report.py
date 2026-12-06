@@ -78,6 +78,14 @@ def analyse(net, part, main):
     nodes.reverse()
     place = lambda index: (layers[index // size], round(window.x0 + ((index % size) % W + 0.5) * g, 1), round(window.y0 + ((index % size) // W + 0.5) * g, 1))
     blocked_flat = blocked.reshape(-1); stretches, run = [], []
+    in_the_way = collections.Counter()   # tracks / vias the way runs over although nothing fixed shuts it: they would have to be ripped and laid again
+    soft_flat = soft.reshape(-1)
+    for index in nodes[::2]:
+        if not soft_flat[index] or blocked_flat[index]: continue
+        layer, x, y = place(index); point = Point(x, y)
+        for i in nearby(point.buffer(largest_clearance + radius + 0.3)):
+            it = items[i]
+            if it.alive and it.net != net and layer in it.layers and rippable(it) and point.distance(it.geom) - radius < clearance_of(net, it.net): in_the_way[(it.net, class_of(it.net) or '-')] += 1
     for index in nodes:
         if blocked_flat[index]: run.append(index)
         elif run: stretches.append(run); run = []
@@ -87,6 +95,7 @@ def analyse(net, part, main):
     doors_total += shut_vias
     lines.append(head + f': cheapest way about {len(nodes) * g * 1.1:.0f} mm (grid {g} mm), doors that are shut {len(stretches)}, blocked length {sum(len(s) for s in stretches) * g:.1f} mm, '
                  f'layer changes {len(changes)} (of them without room for a via: {shut_vias})' + (' at ' + ', '.join(f'({x}, {y})' for layer, x, y in changes[:6]) if changes else ''))
+    if in_the_way: lines.append('  runs over (would be ripped): ' + '; '.join(f'{other} [{cls_other}] {count} cells' for (other, cls_other), count in in_the_way.most_common(6)))
     for stretch in stretches:
         near = {}
         for index in stretch[::2]:
