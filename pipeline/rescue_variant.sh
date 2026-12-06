@@ -37,6 +37,7 @@ if [ -z "$board" ]; then board=$(ls "$src"/*_rescued.kicad_pcb 2>/dev/null | hea
 mkdir -p logs
 sidecars() { for s in kicad_pro kicad_dru clearance_matrix.json; do cp "stage2_kicad/$1.$s" "stage2_kicad/$2.$s"; done; }
 refill() { kicad-cli pcb drc --severity-all --refill-zones --save-board --format json -o "logs/drc_$1.json" "stage2_kicad/$1.kicad_pcb" > "$out/refill.log" 2>&1; }
+not_kept() { cp "stage2_kicad/$1.kicad_pcb" "$out/not_kept_$2.kicad_pcb"; cp "logs/drc_$1.json" "$out/not_kept_$2_drc.json"; }   # a step whose board is not kept: the board and its check stay beside the results, to see why
 open_count() { $PY -c "import json, sys; print(len(json.load(open(sys.argv[1], encoding='utf-8')).get('unconnected_items', [])))" "logs/drc_$1.json" 2>/dev/null || echo "?"; }
 # the errors the completion step repairs itself in the next round: copper too close / shorted, loose track ends and vias. Not counted: an error between two
 # pads (the parts stand too close for the rule: a matter of the placement, no track can repair it; pad_pair_count reports them)
@@ -81,7 +82,7 @@ if [ -n "${GROW_POURS:-}" ]; then
         sidecars "$current" "$grown"; refill "$grown"
         echo "== after the pours were widened" >> "$out/drc_summary.txt"; drc_summary "logs/drc_$grown.json" | tee -a "$out/drc_summary.txt"
         note "$(grep '^grow pours:' "$out/grow_pours.log" | tail -1); DRC open connections $(open_count "$grown"), errors to repair $(fixable_count "$grown")"
-        if [ "$(open_count "$grown")" = 0 ] && [ "$(fixable_count "$grown")" = 0 ]; then current=$grown; else note "widened pours not kept"; fi
+        if [ "$(open_count "$grown")" = 0 ] && [ "$(fixable_count "$grown")" = 0 ]; then current=$grown; else note "widened pours not kept"; not_kept "$grown" grown; fi
     else
         note "pour widening wrote no board (see grow_pours.log)"
     fi
@@ -97,9 +98,24 @@ if [ -n "${MORE_VIAS:-}" ]; then
         sidecars "$current" "$more"; refill "$more"
         echo "== after vias were added to the arrays" >> "$out/drc_summary.txt"; drc_summary "logs/drc_$more.json" | tee -a "$out/drc_summary.txt"
         note "$(grep '^more array vias:' "$out/more_array_vias.log" | tail -1); DRC open connections $(open_count "$more"), errors to repair $(fixable_count "$more")"
-        if [ "$(open_count "$more")" = 0 ] && [ "$(fixable_count "$more")" = 0 ]; then current=$more; else note "added vias not kept"; fi
+        if [ "$(open_count "$more")" = 0 ] && [ "$(fixable_count "$more")" = 0 ]; then current=$more; else note "added vias not kept"; not_kept "$more" vias; fi
     else
         note "the via step wrote no board (see more_array_vias.log)"
+    fi
+fi
+# a second pour on the inner signal layer over the necks of the trunk pours, stitched by vias (STACK_POURS: the smallest neck in mm2 that gets one);
+# kept only if the refill leaves everything connected and no error to repair
+if [ -n "${STACK_POURS:-}" ]; then
+    stacked=${name}_stacked
+    $PY "$pipeline_dir/stack_pours.py" "stage2_kicad/$current.kicad_pcb" "stage2_kicad/$stacked.kicad_pcb" --trunks rules/power_trunks.json --min-area "$STACK_POURS" \
+        --report "$out/stack_pours.json" --verify > "$out/stack_pours.log" 2>&1
+    if [ -f "stage2_kicad/$stacked.kicad_pcb" ] && ! grep -q 'verify FAILED' "$out/stack_pours.log"; then
+        sidecars "$current" "$stacked"; refill "$stacked"
+        echo "== after pours were stacked on the inner layer" >> "$out/drc_summary.txt"; drc_summary "logs/drc_$stacked.json" | tee -a "$out/drc_summary.txt"
+        note "$(grep '^stack pours:' "$out/stack_pours.log" | tail -1); DRC open connections $(open_count "$stacked"), errors to repair $(fixable_count "$stacked")"
+        if [ "$(open_count "$stacked")" = 0 ] && [ "$(fixable_count "$stacked")" = 0 ]; then current=$stacked; else note "stacked pours not kept"; not_kept "$stacked" stacked; fi
+    else
+        note "the stacking step wrote no board (see stack_pours.log)"
     fi
 fi
 cp "stage2_kicad/$current.kicad_pcb" "$out/${name}_rescued.kicad_pcb"; cp "logs/drc_$current.json" "$out/drc_${name}_rescued.json"

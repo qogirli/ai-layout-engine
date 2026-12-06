@@ -215,6 +215,7 @@ def simulate(net, terminals, title):
     vias = [v for v in via_rows if v['kind'] == 'via']
     result['vias'] = len(vias); result['vias_over_limit'] = [v for v in vias if v['current'] > VIA_LIMIT]
     result['max_via_current'] = max([v['current'] for v in vias], default=0.0)
+    result['via_currents'] = [[v['x'], v['y'], v['current']] for v in vias]   # every via with its current: the step that adds vias to the arrays reads this
     # picture
     try:
         import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
