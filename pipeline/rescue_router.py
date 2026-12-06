@@ -700,6 +700,24 @@ def lay(net, steps, width, via_diameter, cluster=0):
 statistics = collections.Counter()
 
 
+def onto_array(net, steps):
+    """a power track that ends on one via of an array of its net goes on to the middle of the vias around that end, so that all of them lie in the end of the
+    track (12-07: the track stopped at the first via of a 2 x 2 array; that via carried 2.2 A of 4 A, the others hung on the thin ties of the array)"""
+    out = list(steps)
+    for at_start in (True, False):
+        step = out[0] if at_start else out[-1]
+        if step[0] != 'seg': continue
+        end = step[2] if at_start else step[3]
+        block = [items[i].geom.centroid for i in nearby(Point(end).buffer(2.0 * ARRAY_PITCH)) if items[i].alive and items[i].net == net and items[i].kind == 'via' and items[i].locked]
+        block = [c for c in block if c.distance(Point(end)) < 2.0 * ARRAY_PITCH]
+        if len(block) < 3 or min(c.distance(Point(end)) for c in block) > ARRAY_PITCH: continue
+        middle = (round(sum(c.x for c in block) / len(block), 4), round(sum(c.y for c in block) / len(block), 4))
+        if math.dist(end, middle) < 0.05: continue
+        if at_start: out.insert(0, ('seg', step[1], middle, end))
+        else: out.append(('seg', step[1], end, middle))
+    return out
+
+
 def try_joint(net, part_a, part_b, shape_a, shape_b, depth, record):
     """one joint between two components of a net; True when the copper is laid (and, after a rip-up, every ripped net has its connections back)"""
     cls = class_of(net); class_w = class_width.get(cls, 0.25); via_diameter = class_via.get(cls, (0.6, 0.3))[0]
@@ -731,6 +749,9 @@ def try_joint(net, part_a, part_b, shape_a, shape_b, depth, record):
             for extra in (0.25 * window.g, 0.6 * window.g, window.g):
                 status, steps = search(window, width, relax, use_vias, rip, extra, prefer, cluster)
                 if status != 'ok': reasons.append(status + (' (rip-up)' if rip else '')); break
+                if pour_to_pour:
+                    longer = onto_array(net, steps)
+                    if len(longer) != len(steps) and exact_conflicts(net, longer, width, via_diameter, relax, strict, cluster) == (0, set()): steps = longer
                 if width < WIDTH_FLOOR - 1e-9 and sum(math.dist(s[2], s[3]) for s in steps if s[0] == 'seg') > SHORT_STRETCH: reasons.append('thin track too long'); break
                 fixed, soft = exact_conflicts(net, steps, width, via_diameter, relax, strict, cluster)
                 if fixed or (soft and not rip): reasons.append('exact check failed'); continue

@@ -248,7 +248,11 @@ for net, members in groups:
         for cell, ((patches, ties, cuts), beside) in results.items():
             if len(patches) + len(ties) == len(joined) and len(beside) == 1:   # new copper on every layer and one neighbour: only if the place beside it
                 step = (cell[0] - beside[0][0], cell[1] - beside[0][1])        # (along the face of the block) can take a via too; else it sticks out alone
-                if len(members) + len(added) + 1 >= wanted or not any((cell[0] + side * step[1], cell[1] + side * step[0]) in results for side in (1, -1)): continue   # nor as the last via
+                def fits_beside(lateral):   # the place beside it need not touch the block yet (12-07: its own neighbour of the block was a pad): it would hang on this via
+                    if lateral in results: return True
+                    if lateral in taken or lateral in refused or max(abs(lateral[0]), abs(lateral[1])) > REACH: return False
+                    return place(net, spot(lateral), [spot(cell)], joined) is not None
+                if len(members) + len(added) + 1 >= wanted or not any(fits_beside((cell[0] + side * step[1], cell[1] + side * step[0])) for side in (1, -1)): continue   # nor as the last via
             choices.append(((len(patches) + 2 * len(ties), -min(len(beside), 2), round(math.dist(spot(cell), middle), 3), cell), cell, (patches, ties, cuts)))   # least new copper, then a compact group, then near the current
         if not choices: break
         _, cell, (patches, ties, cuts) = min(choices, key=lambda choice: choice[0])

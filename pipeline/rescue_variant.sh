@@ -104,9 +104,9 @@ if [ -n "${STACK_POURS:-}" ]; then
 fi
 # more vias for the via groups of the trunks that carry too much current per via (MORE_VIAS: amps per via the groups are filled up to). The current of
 # every via comes from the simulation of the board as it stands (with the stacks: their vias are groups too). After a pass the current divides anew,
-# so a second pass looks again (MORE_VIAS_PASSES, default 2). A pass is kept only if the refill leaves everything connected and no error to repair
+# so further passes look again (MORE_VIAS_PASSES, default 3; a pass that adds nothing ends the loop). A pass is kept only if the refill leaves everything connected and no error to repair
 if [ -n "${MORE_VIAS:-}" ]; then
-    for pass in $(seq 1 "${MORE_VIAS_PASSES:-2}"); do
+    for pass in $(seq 1 "${MORE_VIAS_PASSES:-3}"); do
         more=${name}_vias$pass
         $PY stage3_pi/dc_pi_sim.py "stage2_kicad/$current.kicad_pcb" "$out/pi_before_vias$pass" > "$out/pi_before_vias$pass.log" 2>&1
         $PY "$pipeline_dir/more_array_vias.py" "stage2_kicad/$current.kicad_pcb" "stage2_kicad/$more.kicad_pcb" --trunks rules/power_trunks.json --pi "$out/pi_before_vias$pass/dc_pi_results.json" \
