@@ -441,10 +441,17 @@ class Window:
         self.edge = (distance_transform_edt(rasterize([outline], x0, y0, g, W, H)) * g).astype(np.float32) if outline is not None else np.full((H, W), np.inf, dtype=np.float32)
         self.hard_base, self.hard_other, self.soft_base, self.soft_other = {}, {}, {}, {}
         base_key = round(base_clearance, 3)
+        # copper that lies outside the window counts too when its clearance reaches in: the distances are taken on a grid wider by the largest clearance (12-07:
+        # a pad 0.3 mm outside the window with 2.0 mm of clearance was not seen, the path of a 4 A joint ran along the window rim, the exact check refused it
+        # every time and the joint went 70 mm round a connector instead of 10 mm straight)
+        P = int(math.ceil((largest_clearance + 1.0) / g))
+        def reach_field(geoms):
+            if not geoms: return np.full((H, W), np.inf, dtype=np.float32)
+            return distance_field(rasterize(geoms, x0 - P * g, y0 - P * g, g, W + 2 * P, H + 2 * P), g)[P:P + H, P:P + W]
         def fields(groups, start):
-            base = distance_field(rasterize(groups.pop(base_key, []), x0, y0, g, W, H), g) - base_clearance
+            base = reach_field(groups.pop(base_key, [])) - base_clearance
             other = start.copy() if start is not None else np.full((H, W), np.inf, dtype=np.float32)
-            for d, geoms in groups.items(): other = np.minimum(other, distance_field(rasterize(geoms, x0, y0, g, W, H), g) - d)
+            for d, geoms in groups.items(): other = np.minimum(other, reach_field(geoms) - d)
             return base, other
         for layer in COPPER:
             hard, soft = collections.defaultdict(list), collections.defaultdict(list)
@@ -922,13 +929,15 @@ joined = 0
 for round_number in (1, 2, 3):   # again while joints are made: a joint that failed may fit after the others moved their copper
     made_this_round = 0; given_up = {net: set() for net, count in order}; nearest = {}
     while time.time() - started < TIME_LIMIT:
-        # the shortest open joint of the whole board first: a long branch laid early takes the way out of the short ones
+        # the shortest open joint of the whole board first: a long branch laid early takes the way out of the short ones. Before all of them the joints between two
+        # pours (a trunk at its planned width): the wide joint needs the direct corridor, a thin branch finds a way round it (12-07: a thin branch laid first
+        # crossed the only short corridor of a 4 A joint, which then went 70 mm round a connector)
         for net, count in order:
             if net not in nearest:
-                found = candidates_of(net, given_up[net]); nearest[net] = found[0][0] if found else None
-        waiting = [(distance, net) for net, distance in nearest.items() if distance is not None]
+                found = candidates_of(net, given_up[net]); nearest[net] = (0 if has_pour(found[0][1]) and has_pour(found[0][2]) else 1, found[0][0]) if found else None
+        waiting = [(key, net) for net, key in nearest.items() if key is not None]
         if not waiting: break
-        distance, net = min(waiting)
+        key, net = min(waiting)
         entry = report['nets'].setdefault(net, {'class': class_of(net), 'components': dict(order)[net], 'joints': []})
         transaction += 1; mark = len(journal)
         made = join_once(net, 0, entry, given_up[net], limit=1)

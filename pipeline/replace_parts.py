@@ -17,7 +17,7 @@ person at the layout tool picks the part up and puts it down where its pads look
   - the part stays where it is when no legal place is cheaper than its present one.
 The completion router then joins the pads; what it cannot join shows up in the corridor report again.
 
-PLAN.json: {"relay_nets": [net, ...], "drop_doubling_tracks_of": [net, ...], "drop_doubling_max_width_mm": 1.0, "parts": [{"ref": "R1", "radius": 12, "rotations": [0, 90, 180, 270], "around": "net" | "R2.1" | [x, y], "shift": [dx, dy], "rotate": deg}]}
+PLAN.json: {"relay_nets": [net, ...], "relay_tracks": [{"net": net, "box": [x0, y0, x1, y1], "layers": [...], "min_width_mm": w, "vias": true}, ...], "drop_doubling_tracks_of": [net, ...], "drop_doubling_max_width_mm": 1.0, "parts": [{"ref": "R1", "radius": 12, "rotations": [0, 90, 180, 270], "around": "net" | "R2.1" | [x, y], "shift": [dx, dy], "rotate": deg}]}
   "shift" / "rotate": this move and no search. "force": the best legal place of the search is taken even when the cost says the part could stay. "around": the centre of the search ("net": the copper of the part's net with the fewest pads that is nearest)."""
 import sys, os, re, json, math, collections
 
@@ -172,6 +172,17 @@ relaid = 0
 for net in plan.get('relay_nets', []):
     for i, it in enumerate(items):
         if it.alive and it.net == net and it.kind in ('track', 'via') and not it.locked: it.alive = False; dead.append(i); relaid += 1
+# "relay_tracks": [{"net": net, "box": [x0, y0, x1, y1], "layers": [layer, ...], "min_width_mm": w, "vias": true}, ...]: only the free tracks of the net that lie
+# wholly inside the box (on one of the layers, at least this wide) are taken out, with "vias" its free vias in the box too; the rest of the net stays (12-07: the
+# 4 A joint of a shunt net went 70 mm round a connector on the inner layer, the direct corridor of 10 mm being crossed by a thin branch of the neighbour net)
+for entry in plan.get('relay_tracks', []):
+    x0, y0, x1, y1 = map(float, entry['box']); window = MultiPoint([(x0, y0), (x1, y1)]).envelope
+    wanted_layers = set(entry.get('layers') or []); least = float(entry.get('min_width_mm') or 0)
+    for i, it in enumerate(items):
+        if not it.alive or it.net != entry['net'] or it.kind not in ('track', 'via') or it.locked or not window.contains(it.geom): continue
+        if it.kind == 'track' and ((wanted_layers and not wanted_layers & set(it.layers)) or it.width < least - 1e-9): continue
+        if it.kind == 'via' and not entry.get('vias'): continue
+        it.alive = False; dead.append(i); relaid += 1
 if relaid: env['rebuild_tree']()
 for net in plan.get('drop_doubling_tracks_of', []):
     def pieces(): return sorted(sorted(items[i].ref for i in component if items[i].kind == 'pad') for component in components(net))
