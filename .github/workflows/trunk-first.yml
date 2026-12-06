@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       variants:
-        description: 输入区方案列表（下扩 mm:J7/J6 出线环 mm），JSON 数组；"10:3:resume" 从反馈步重做全板布局，"10:3:tail" 只重做 CP15 板和主干走线（保留已完成的全板布局）
+        description: 输入区方案列表（下扩 mm:J7/J6 出线环 mm），JSON 数组；"10:3:resume" 从反馈步重做全板布局，"10:3:tail" 只重做 CP15 板和主干走线（保留已完成的全板布局），"10:3:from=Z5" 保留 Z5 之前各分区的位置、从 Z5 起重放，再做 CP15 板和主干走线
         default: '["8:3","8:2","10:3","10:2"]'
       data_ref:
         description: 私有数据仓库的分支
@@ -67,5 +67,5 @@ jobs:
       - name: 结果推回私有仓库
         if: always()
         run: |
-          variant="${{ matrix.variant }}"; variant=${variant%:resume}; variant=${variant%:tail}; tag=${variant/:/_}
+          variant="${{ matrix.variant }}"; variant=${variant%:resume}; variant=${variant%:tail}; variant=${variant%%:from=*}; tag=${variant/:/_}
           bash engine/pipeline/publish_results.sh data "${{ inputs.data_ref }}" "CP15 方案 ${{ matrix.variant }}：GitHub Actions 运行 ${{ github.run_id }} 的结果" "results/stage3/CP15/variant_$tag"

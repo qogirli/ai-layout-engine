@@ -9,7 +9,7 @@
 set -u
 pipeline_dir=$(cd "$(dirname "$0")" && pwd)
 data=$(cd "$1" && pwd); variant=$2
-resume=${RESUME_FROM:-}; case "$variant" in *:resume) resume=feedback; variant=${variant%:resume};; *:tail) resume=tail; variant=${variant%:tail};; esac   # "10:3:resume" = variant 10:3 from the feedback step on; "10:3:tail" = only the CP15 board and its trunks (the full placement is kept)
+resume=${RESUME_FROM:-}; from_zone=; case "$variant" in *:resume) resume=feedback; variant=${variant%:resume};; *:tail) resume=tail; variant=${variant%:tail};; *:from=*) resume=feedback; from_zone=${variant##*:from=}; variant=${variant%:from=*};; esac   # "10:3:resume" = variant 10:3 from the feedback step on; "10:3:tail" = only the CP15 board and its trunks (the full placement is kept); "10:3:from=Z5" = the zones before Z5 stay as they were (plan23_sequential.json), Z5 and the later zones are placed again, then CP15 + trunks
 tag=${variant/:/_}
 PY=${PY:-python3}; export KICAD_PYTHON=${KICAD_PYTHON:-$PY} PYTHONUTF8=1 PYTHONUNBUFFERED=1
 out=$data/results/stage3/CP15/variant_$tag; work=$out/trunk_first; status=$out/status.txt; progress_path=results/stage3/CP15/variant_$tag
@@ -18,7 +18,9 @@ out=$data/results/stage3/CP15/variant_$tag; work=$out/trunk_first; status=$out/s
 if [ "$resume" = tail ]; then
     rm -f "$out"/trunks_CP15* "$out"/cand_CP15_* "$out"/build_CP15.log "$data"/stage2_kicad/cand_CP15_$tag.kicad_pcb
 elif [ -n "$resume" ]; then
+    if [ -n "$from_zone" ]; then cp "$out/plan23_sequential.json" "$data/.plan23_before.json" 2>/dev/null || { echo "cannot continue from $from_zone: no plan23_sequential.json"; exit 0; }; fi
     rm -f "$out"/plan23_* "$out"/precheck* "$out"/trunks_CP15* "$out"/cand_CP15_* "$out"/diagnose.log "$out"/build_CP15.log "$out"/feedback.log; rm -rf "$out/infeasible"
+    if [ -n "$from_zone" ]; then mv "$data/.plan23_before.json" "$out/plan23_before.json"; fi
 else
     rm -rf "$out"
 fi
@@ -96,6 +98,20 @@ d = json.load(open(sys.argv[1])); status = d.get('failed_status', {})
 print(','.join(z for z in d.get('failed_zones', []) if '#' not in z and (sys.argv[2] != 'infeasible' or status.get(z, 'INFEASIBLE') == 'INFEASIBLE')))
 PYEOF
 }
+if [ -n "$from_zone" ]; then
+    # continue the placement: the zones before $from_zone are preloaded from the earlier result, the others solved again (no pre-check)
+    only_zones=$($PY - "$out/plan23_floorplan.json" "$from_zone" <<'PYEOF'
+import json, sys
+order = json.load(open(sys.argv[1]))['order']; start = next((i for i, z in enumerate(order) if z.startswith(sys.argv[2])), None)
+print(','.join(order[start:]) if start is not None else '')
+PYEOF
+)
+    [ -n "$only_zones" ] || { note "cannot continue: zone $from_zone is not in the placement order"; exit 0; }
+    note "placement continues from $from_zone: $only_zones (the zones before it stay as they were)"
+    PRELOAD_PLACED="$out/plan23_before.json" ONLY_ZONES=$only_zones STOP_ON_FAIL=1 SEQUENTIAL=1 $PY module_place.py "$out/plan23_floorplan.json" "$out/plan23_part.json" "${PLACE_SECONDS:-150}" > "$out/plan23_part.log" 2>&1
+    if [ ! -f "$out/plan23_part.json" ]; then note "placement from $from_zone: no result (see plan23_part.log)"; exit 0; fi
+    $PY "$pipeline_dir/merge_placements.py" "$out/plan23_before.json" "$out/plan23_part.json" "$out/plan23_sequential.json" "$only_zones" > "$out/merge.log" 2>&1
+else
 SEQUENTIAL=1 FEASIBILITY_ONLY=1 KEEPOUT_PENALTY=0 ONLY_ZONES=$PRECHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck_hard.json" "${PRECHECK_SECONDS:-45}" > "$out/precheck_hard.log" 2>&1
 hard_failed=$(failed_zones_of "$out/precheck_hard.json"); [ -f "$out/precheck_hard.json" ] || hard_failed=$CHECK_ZONES
 if [ -n "$hard_failed" ]; then note "pre-check with hard pour corridors: no solution for $hard_failed"; else note "pre-check with hard pour corridors: every zone has room"; fi
@@ -122,6 +138,7 @@ else
     note "pre-check passed (soft pour corridors)"
 fi
 STOP_ON_FAIL=1 SEQUENTIAL=1 $PY module_place.py "$out/plan23_floorplan.json" "$out/plan23_sequential.json" "${PLACE_SECONDS:-150}" > "$out/plan23_sequential.log" 2>&1
+fi
 note "full placement finished"
 if ! $PY -c "import json,sys; sys.exit(0 if not json.load(open(sys.argv[1])).get('failed_zones') else 1)" "$out/plan23_sequential.json" 2>/dev/null; then
     failed=$(failed_zones_of "$out/plan23_sequential.json")

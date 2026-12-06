@@ -33,6 +33,11 @@ for ref_, zone_ in FLOORPLAN.get('zone_override', {}).items():
 # BORROW_PENALTY per part (12-05: Z5 is the last high-voltage zone, T3 and T2 take most of it, while Z3 / Z4 keep gaps beside it); parts the
 # earlier zones placed there are obstacles like in a joint solve
 BORROW = FLOORPLAN.get('borrow', {})
+# near_obstacle_mm (floorplan) / NEAR_OBSTACLE_MM (env), default 0 = off: the parts that earlier zones placed within this distance OUTSIDE the zone count as
+# obstacles too, so the net-class clearance (and the 5 mm hot-part rule) holds across a zone boundary. Without it only the zone-edge inset keeps
+# two neighbours apart (half the class clearance on each side, and only for high-voltage parts): with the inset off (Z5), or when the neighbour
+# stands at its own boundary with a low-voltage pad, nothing does. 6.5 = the largest rule (5 mm hot part - electrolytic, + the placement margin)
+NEAR_OBSTACLE_MM = float(os.environ.get('NEAR_OBSTACLE_MM', FLOORPLAN.get('near_obstacle_mm', 0)))
 # a zone is a rectangle [x0, y0, x1, y1] or a rectilinear polygon given as a list of rectangles (12-05, qogir: plan zones
 # as polygons); the extra rectangles become sub-zones "<zone>#2", "<zone>#3" that the zone's parts use without penalty
 ZR, SUBZONES = {}, {}
@@ -337,7 +342,8 @@ def register_placed(r, p, x, y):
     fixed_pin[(r, 'centre')] = (x + p['w'] // 2, y + p['h'] // 2)
     def absolute(box): return None if box is None else (x + box[0], y + box[1], x + box[2], y + box[3])
     placed[r] = dict(side=p['side'], box=(x, y, x + p['w'], y + p['h']), tht_box=absolute(p['tht_box']), tht_boxes=[absolute(b) for b in p['tht_boxes']], pad_box=absolute(p['pad_box']), hv_box=absolute(p['hv_box']),
-                     primary_box=absolute(p['primary_box']), secondary_box=absolute(p['secondary_box']))
+                     primary_box=absolute(p['primary_box']), secondary_box=absolute(p['secondary_box']),
+                     core_boxes=[absolute(b) for b in p['core_boxes']], plate=bool(r in comps and comps[r].get('low_profile_under')))
 hint_data = json.load(open(os.environ['HINT'])) if os.environ.get('HINT') else {}
 hint = hint_data.get('parts', {})
 # solve_first {zone: [refs]} (12-05, Z5 of 10:3 / 8:3 / 10:2: with the big THT transformer T2 among its 44 parts the zone had no solution in 700 s, without it one in 8 s):
@@ -509,12 +515,21 @@ while QUEUE:
             for L, M_, k in ((IX, IY, 'i'), (BX, BY, 'b'), (TX, TY, 't')):
                 L.append(m.new_fixed_size_interval_var(hx, s, hname + k + 'x')); M_.append(m.new_fixed_size_interval_var(hy, s, hname + k + 'y'))
     borrow_area = [ZR[g] for r in refs for _, g in V[r]['inzone']]
+    near = q(NEAR_OBSTACLE_MM) if NEAR_OBSTACLE_MM > 0 else 0
     def intersects_area(box):
-        return any(box[0] < a[2] and box[2] > a[0] and box[1] < a[3] and box[3] > a[1] for a in borrow_area)
+        return any(box[0] < a[2] + near and box[2] > a[0] - near and box[1] < a[3] + near and box[3] > a[1] - near for a in borrow_area)
     obstacles = [ref for ref, p in placed.items() if intersects_area(p['box'])]
+    plate_obstacles = False
     for ref in obstacles:
         p = placed[ref]; x0_, y0_, x1_, y1_ = p['box']
-        if p['side'] == 'F':
+        if p['side'] == 'F' and p.get('plate') and p.get('core_boxes'):
+            # a heatsink block placed earlier (12-06, borrow from Z4: the whole plate as one obstacle overlapped the small parts that stand under it and the
+            # model was infeasible at once): its member bodies block everything, the raised plate only blocks tall parts, as in the block's own solve
+            for k_, (cx0, cy0, cx1, cy1) in enumerate(p['core_boxes']):
+                IX.append(m.new_fixed_size_interval_var(cx0, cx1 - cx0, f'{ref}ocx{k_}')); IY.append(m.new_fixed_size_interval_var(cy0, cy1 - cy0, f'{ref}ocy{k_}'))
+            TX.append(m.new_fixed_size_interval_var(x0_, x1_ - x0_, ref + 'opx')); TY.append(m.new_fixed_size_interval_var(y0_, y1_ - y0_, ref + 'opy'))
+            plate_obstacles = True
+        elif p['side'] == 'F':
             IX.append(m.new_fixed_size_interval_var(x0_, x1_ - x0_, ref + 'ox')); IY.append(m.new_fixed_size_interval_var(y0_, y1_ - y0_, ref + 'oy'))
             if ref in comps and tall(ref): TX.append(IX[-1]); TY.append(IY[-1])
         for bottom_box in ([p['box']] if p['side'] == 'B' else p['tht_boxes']):
@@ -573,7 +588,7 @@ while QUEUE:
                 for k_, (a0, b0, a1, b1) in enumerate(blocked):
                     KX.append(m.new_fixed_size_interval_var(a0, a1 - a0, f'ko{layer}{k_}x')); KY.append(m.new_fixed_size_interval_var(b0, b1 - b0, f'ko{layer}{k_}y'))
                 m.add_no_overlap_2d(KX, KY)
-    if any(comps[r].get('low_profile_under') for r in refs): m.add_no_overlap_2d(TX, TY)
+    if plate_obstacles or any(comps[r].get('low_profile_under') for r in refs): m.add_no_overlap_2d(TX, TY)
     def separate(a_box, b_box, gap, escape=()):
         l = [m.new_bool_var('') for _ in range(4)]
         m.add(a_box[2] + gap <= b_box[0]).only_enforce_if(l[0]); m.add(b_box[2] + gap <= a_box[0]).only_enforce_if(l[1])
