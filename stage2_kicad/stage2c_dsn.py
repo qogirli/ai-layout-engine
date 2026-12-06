@@ -143,11 +143,36 @@ if boundary_match:
 # has the default clearance class (kicad_default), which carries the 6 mm rule against the isolated secondary. Only counts are printed (public Action
 # log); the pads of other nets whose centre lies inside a keepout (they cannot be routed out any more) go to keepout_report.json beside the DSN.
 inset_mm = float(os.environ.get('POUR_KEEPOUT_INSET_MM', '0.8'))
+# POUR_HALO=1 (12-06): keep foreign copper out of the clearance halo of mains / bus pours as well (pour_halo.py): the zone filler keeps the matrix clearance (3 mm /
+# 2.5 mm against low-voltage nets) from foreign copper and cuts a bay into the pour for every track or via closer than that, but the router only kept 0.2 mm from the
+# keepout 0.8 mm inside the pour. The halo of a pour = rule clearance against the LowVoltageSignal class (Mains 3.0, bus 2.5, PE / PGND / shunt: none) minus the
+# router's default clearance 0.2 mm; the pour's own branch pads and foreign pads inside the halo get doors.
+halo_on = os.environ.get('POUR_HALO') == '1'
+halo_rule = {}
+for a, b, value in matrix['pairs']:
+    if 'LowVoltageSignal' in (a, b) and a != b:
+        other = a if b == 'LowVoltageSignal' else b
+        halo_rule[other] = max(halo_rule.get(other, 0.0), value)
 keepout_note = 'off'
 if inset_mm >= 0:
     try:
-        from shapely.geometry import Polygon, Point
+        from shapely.geometry import Polygon, Point, box as shapely_box
+        from pour_halo import halo_keepout
         board_text = board_path.read_text(encoding='utf-8')
+        pads_on_layer, board_area, halo_pours, halo_doors, halo_failed = {}, None, 0, 0, []
+        if halo_on:
+            for footprint in board.Footprints():
+                for pad in footprint.Pads():
+                    if not pad.GetNetname(): continue
+                    extent = pad.GetBoundingBox()
+                    shape = shapely_box(extent.GetX() / 1e6, extent.GetY() / 1e6, extent.GetRight() / 1e6, extent.GetBottom() / 1e6)
+                    for layer_name in ('F.Cu', 'B.Cu'):
+                        if pad.IsOnLayer(board.GetLayerID(layer_name)): pads_on_layer.setdefault(layer_name, []).append((pad.GetNetname(), shape))
+            outline_match = re.search(r'\(boundary\s*\(path\s+pcb\s+0\s+([^)]*)\)', text)
+            if outline_match:
+                numbers = [float(number) for number in outline_match.group(1).split()]
+                board_area = Polygon([(x / units_per_mm, -y / units_per_mm) for x, y in zip(numbers[0::2], numbers[1::2])])   # DSN y runs upwards
+                if not board_area.is_valid: board_area = board_area.buffer(0)
         copper_layer_names = {'F.Cu': layer_names[0], 'B.Cu': layer_names[-1]}
         keepouts, pour_count, several_outlines, tiny_parts, blocked_pads = [], 0, 0, 0, []
         keepout_area = 0.0
@@ -165,7 +190,20 @@ if inset_mm >= 0:
             points = [(float(a), float(b)) for a, b in re.findall(r'\(xy ([\d.\-]+) ([\d.\-]+)\)', outline_text)]
             pour = Polygon(points)
             if not pour.is_valid: pour = pour.buffer(0)
-            inner = pour.buffer(-inset_mm).simplify(0.02)
+            pour_class = board.FindNet(net_match.group(1)).GetNetClassName()
+            halo_mm = halo_rule.get(pour_class, 0.0) if halo_on else 0.0
+            if halo_mm > 0.2 + 1e-6:
+                layer_pads = pads_on_layer.get(layer_match.group(1), [])
+                own_pads = [shape for net_of_pad, shape in layer_pads if net_of_pad == net_match.group(1)]
+                foreign_pads = [shape for net_of_pad, shape in layer_pads if net_of_pad != net_match.group(1)]
+                try:
+                    inner, halo_report = halo_keepout(pour, halo_mm - 0.2, inset_mm, own_pads, foreign_pads, board_area)
+                    inner = inner.simplify(0.02)
+                    halo_pours += 1; halo_doors += halo_report['own_doors'] + halo_report['foreign_doors']
+                except Exception as halo_error:   # one odd pour keeps the plain inset keepout; the type of the error goes to the log, not its text
+                    inner = pour.buffer(-inset_mm).simplify(0.02); halo_failed.append(type(halo_error).__name__)
+            else:
+                inner = pour.buffer(-inset_mm).simplify(0.02)
             parts = [inner] if inner.geom_type == 'Polygon' else list(getattr(inner, 'geoms', []))
             pour_count += 1
             layer_token = copper_layer_names[layer_match.group(1)]   # as the DSN writes it: layer_names keep their quotes ("Top Layer"); a second pair of quotes made Freerouting skip every keepout (run 47617100859)
@@ -187,8 +225,8 @@ if inset_mm >= 0:
             boundary_start = text.index('(boundary')
             boundary_end = matching_paren(text, boundary_start)
             text = text[:boundary_end + 1] + '\n' + '\n'.join(keepouts) + text[boundary_end + 1:]
-        dsn_path.with_name('keepout_report.json').write_text(json.dumps({'inset_mm': inset_mm, 'keepouts': len(keepouts), 'area_mm2': round(keepout_area, 1), 'pads_of_other_nets_inside': blocked_pads}, indent=1), encoding='utf-8')
-        keepout_note = f'{len(keepouts)} keepouts from {pour_count} pours (inset {inset_mm} mm, {keepout_area:.0f} mm2, {tiny_parts} thin parts dropped, {several_outlines} zones left as planes), {len(blocked_pads)} pads of other nets with the centre inside'
+        dsn_path.with_name('keepout_report.json').write_text(json.dumps({'inset_mm': inset_mm, 'halo': halo_on, 'halo_pours': halo_pours, 'halo_doors': halo_doors, 'keepouts': len(keepouts), 'area_mm2': round(keepout_area, 1), 'pads_of_other_nets_inside': blocked_pads}, indent=1), encoding='utf-8')
+        keepout_note = f'{len(keepouts)} keepouts from {pour_count} pours (inset {inset_mm} mm, {keepout_area:.0f} mm2, {tiny_parts} thin parts dropped, {several_outlines} zones left as planes), {len(blocked_pads)} pads of other nets with the centre inside' + (f'; halo on {halo_pours} pours with {halo_doors} doors, {len(halo_failed)} pours fell back to the inset keepout {sorted(set(halo_failed))}' if halo_on else '')
     except Exception as error:   # no shapely, odd zone: the DSN keeps the planes only
         keepout_note = f'not done: {error}'
 dsn_path.write_text(text, encoding='utf-8')

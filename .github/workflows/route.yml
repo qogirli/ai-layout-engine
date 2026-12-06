@@ -27,6 +27,9 @@ on:
       pour_inset:
         description: 铜皮禁布区向内缩进 mm（-1 = 不加禁布区）
         default: "0.8"
+      pour_halo:
+        description: 填 1 则市电 / 母线铜皮外面也加禁布区（外扩 = 规则间距 - 0.2 mm），自己网络的分支焊盘留门，让布线器不把别的网络放进铜皮的间距里（铺铜时不再被切口）
+        default: "0"
 
 permissions:
   contents: read
@@ -64,6 +67,7 @@ jobs:
           ROUTE_OUT_SUFFIX: ${{ inputs.out_suffix }}
           PASS1_PLANE_NETS: ${{ inputs.pass1_plane_nets }}
           POUR_KEEPOUT_INSET_MM: ${{ inputs.pour_inset }}
+          POUR_HALO: ${{ inputs.pour_halo }}
         run: bash engine/pipeline/route_variant.sh data "${{ matrix.variant }}" "${{ inputs.passes1 }}" "${{ inputs.passes2 }}"
       - name: 结果推回私有仓库
         if: always()
