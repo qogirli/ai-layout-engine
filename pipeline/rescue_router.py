@@ -18,6 +18,8 @@ Attempts per joint, in this order:
   4. rip-up: tracks and vias of low-voltage nets become passable at a price; what the new path touches is taken out and those nets are joined again (they
      may rip once more, MAX_DEPTH levels). The whole step is undone unless every ripped net gets its connections back, so the number of open connections
      only goes down.
+Before the joints, in this order: (a) pours of the open nets are cleared: unlocked tracks / vias of other nets that lie inside the outline of such a pour
+(they cut it at the refill) are taken out, the fill is predicted without them, and their nets are joined again around the pour; (b) repairs, see below.
 A pour-to-pour joint tries the widest bridge first, with and without rip-up (a thin bridge on a power path is of no use; the power-integrity simulation
 afterwards says whether the bridge is wide enough). Every joint that needed less than the class values is listed in the report.
 Only counts go to stdout (public Action logs); the details go to the report file in the private data folder."""
@@ -169,6 +171,20 @@ for fp in find(root, 'footprint'):
         elif shape == 'roundrect':
             ratio = next((float(c[1]) for c in pad if isinstance(c, list) and c and c[0] == 'roundrect_rratio'), 0.25); rr = ratio * min(w, h)
             geom = box(x - w / 2 + rr, y - h / 2 + rr, x + w / 2 - rr, y + h / 2 - rr).buffer(rr, 8) if rr > 0 else box(x - w / 2, y - h / 2, x + w / 2, y + h / 2)
+        elif shape == 'custom':   # the copper is the list of primitives (pad coordinates) plus the small anchor
+            parts = [Point(x, y).buffer(max(w, h, 0.02) / 2, 8)]
+            for primitive in (find(pad, 'primitives') or [[]])[0][1:]:
+                if not isinstance(primitive, list): continue
+                line_width = float(child_text(primitive, 'width', '0') or 0)
+                if primitive[0] == 'gr_poly':
+                    poly = Polygon([(x + float(q[1]), y + float(q[2])) for q in find(find(primitive, 'pts')[0], 'xy')])
+                    parts.append((poly if poly.is_valid else poly.buffer(0)).buffer(line_width / 2, 8))
+                elif primitive[0] in ('gr_line', 'gr_rect', 'gr_circle', 'gr_arc'):
+                    points = [(x + float(node[1]), y + float(node[2])) for key in ('start', 'center', 'mid', 'end') for node in find(primitive, key)]
+                    if primitive[0] == 'gr_rect' and len(points) == 2: parts.append(box(min(points[0][0], points[1][0]), min(points[0][1], points[1][1]), max(points[0][0], points[1][0]), max(points[0][1], points[1][1])).buffer(line_width / 2, 8))
+                    elif primitive[0] == 'gr_circle' and len(points) == 2: parts.append(Point(points[0]).buffer(math.dist(points[0], points[1]) + line_width / 2, 16))
+                    elif len(points) >= 2: parts.append(LineString(points).buffer(max(line_width, 0.02) / 2, 8))
+            geom = unary_union(parts)
         else: geom = box(x - w / 2, y - h / 2, x + w / 2, y + h / 2)
         geom = affinity.rotate(geom, -pang, origin=(x, y))   # the pad angle of the file is absolute, counter-clockwise on a y-down board
         items.append(Item('pad', net, on, geom, f'{ref}.{pad[1]}', through=(kind == 'thru_hole')))
@@ -183,9 +199,15 @@ for vi in find(root, 'via'):
     at = find(vi, 'at')[0]; size = float(find(vi, 'size')[0][1])
     items.append(Item('via', child_text(vi, 'net'), list(COPPER), Point(float(at[1]), float(at[2])).buffer(size / 2, 16), through=True, uuid_text=child_text(vi, 'uuid'),
                       locked=bool(find(vi, 'locked')), ends=((float(at[1]), float(at[2])),), size=size))
+zone_outlines = []   # (net, name, layer, outline polygon) of the pours on the signal layers
 for zone in find(root, 'zone'):
     if find(zone, 'keepout'): continue
     net = child_text(zone, 'net'); zone_name = child_text(zone, 'name')
+    zone_layers = [l for l in (find(zone, 'layers')[0][1:] if find(zone, 'layers') else [child_text(zone, 'layer')]) if l in COPPER and l not in PLANE_LAYERS]
+    for polygon in find(zone, 'polygon'):
+        shape = Polygon([(float(p[1]), float(p[2])) for p in find(find(polygon, 'pts')[0], 'xy')])
+        if not shape.is_valid: shape = shape.buffer(0)
+        if net and not shape.is_empty: zone_outlines += [(net, zone_name, layer, shape) for layer in zone_layers]
     for fpoly in find(zone, 'filled_polygon'):
         layer = find(fpoly, 'layer')[0][1]
         if layer not in COPPER: continue
@@ -662,14 +684,77 @@ def tidy(value): return f'{value:.4f}'.rstrip('0').rstrip('.')
 
 
 rebuild_tree()
-report = {'nets': {}, 'repairs': [], 'summary': {}}
+report = {'nets': {}, 'pours': [], 'repairs': [], 'summary': {}}
 
-# ---- repairs first: tracks / vias that are too close to foreign copper are taken out and their net is joined again (undone when the net does not get its
+# ---- pours of the open nets first: foreign tracks / vias inside the outline of a pour cut it at the refill (a via of a low-voltage net with its clearance
+# halo is enough to sever a trunk). They are taken out, the fill is predicted without them and their nets are joined again; undone when one of them does
+# not get its connections back. The next refill of the real filler decides; the prediction only has to be good enough for the joints of this run.
+def predicted_fill(net, layer, shape):
+    cls = class_of(net); cut = []
+    for index in nearby(shape.buffer(largest_clearance)):
+        it = items[index]
+        if not it.alive or it.net == net or layer not in it.layers or it.kind == 'zone': continue
+        cut.append(it.geom.buffer(clearance_of(net, it.net) + 0.02, 8))
+    cut += [hole.buffer(HOLE_CLEARANCE) for hole in holes if hole.distance(shape) < 1.0]
+    fill = shape.difference(unary_union(cut)) if cut else shape
+    if outline is not None: fill = fill.intersection(outline.buffer(-edge_floor(cls)))
+    fill = fill.buffer(-0.13, 8).buffer(0.13, 8)   # the filler drops what is thinner than the minimum width
+    pieces = [piece for piece in ([fill] if fill.geom_type == 'Polygon' else list(getattr(fill, 'geoms', []))) if piece.geom_type == 'Polygon' and piece.area > 0.2]
+    own = [items[index] for index in net_items[net] if items[index].alive and items[index].kind != 'zone' and layer in items[index].layers]
+    return [piece for piece in pieces if any(piece.intersects(it.geom) for it in own)]   # an island without a pad or via of the net is removed by the filler
+
+
+def pour_pieces(net, layer, shape):
+    """(pieces of the predicted fill, True when every pad / via of the net that touches the outline sits on the same piece)"""
+    pieces = predicted_fill(net, layer, shape)
+    anchors = [items[index].geom for index in net_items[net] if items[index].alive and items[index].kind in ('pad', 'via') and layer in items[index].layers and items[index].geom.intersects(shape)]
+    hit = {next((k for k, piece in enumerate(pieces) if piece.intersects(anchor)), None) for anchor in anchors}
+    return pieces, len(hit) <= 1 and None not in hit
+
+
+transaction += 1   # the items of the board belong to step 0: from here on they may be taken out
+for net, zone_name, layer, shape in zone_outlines:
+    if net not in open_nets or len(components(net)) < 2: continue
+    def foreign(index, reach):
+        it = items[index]
+        return it.alive and it.kind in ('track', 'via') and not it.locked and it.net != net and layer in it.layers and it.geom.distance(shape) < reach(it)
+    intruders = [index for index in nearby(shape) if foreign(index, lambda it: 1e-6)]   # inside the outline
+    pieces, whole = pour_pieces(net, layer, shape)
+    if not intruders and whole: continue
+    transaction += 1; mark = len(journal); before = {}; before_own = len(components(net)); taken = []
+    def take_out(index):
+        before.setdefault(items[index].net, len(components(items[index].net))); remove_item(index); taken.append(index)
+    for index in intruders: take_out(index)
+    rebuild_tree(); pieces, whole = pour_pieces(net, layer, shape)
+    while not whole and len(taken) < len(intruders) + 40:
+        # still in pieces: something next to the outline cuts through with its clearance. Take out the track / via whose clearance area lies closest to the two largest pieces
+        near_by = [index for index in nearby(shape.buffer(largest_clearance)) if foreign(index, lambda it: clearance_of(net, it.net) + 0.02)]
+        if not near_by or len(pieces) < 2: break
+        first, second = sorted(pieces, key=lambda piece: -piece.area)[:2]
+        def gap(index):
+            area = items[index].geom.buffer(clearance_of(net, items[index].net) + 0.02, 8)
+            return (round(area.distance(first) + area.distance(second), 2), -area.intersection(shape).area)
+        take_out(min(near_by, key=gap)); rebuild_tree(); pieces, whole = pour_pieces(net, layer, shape)
+    for index in list(net_items[net]):
+        if items[index].alive and items[index].kind == 'zone' and items[index].ref == zone_name and items[index].layers == [layer]: remove_item(index)
+    for piece in pieces: add_item(Item('zone', net, [layer], piece, zone_name))
+    rebuild_tree()
+    entry = {'pour_of': net, 'layer': layer, 'taken_out': len(taken), 'nets_laid_again': len(before), 'whole_again': whole, 'joints': []}; restored = len(components(net)) <= before_own
+    for other in sorted(before):
+        given_up = set()
+        while restored and len(components(other)) > before[other]:
+            if time.time() - started > TIME_LIMIT or not join_once(other, 0, entry, given_up): restored = False
+        if not restored: break
+    if restored: statistics['pours cleared'] += 1; statistics['items taken out of pours'] += len(taken)
+    else: undo_to(mark); statistics['pour clearings undone'] += 1
+    entry['kept'] = restored; report['pours'].append(entry)
+    progress(f'rescue: pour cleared ({len(taken)} items)' if restored else 'rescue: pour clearing undone')
+
+# ---- repairs: tracks / vias that are too close to foreign copper are taken out and their net is joined again (undone when the net does not get its
 # connections back): (a) the clearance errors of the DRC file, (b) protective-earth copper closer to the primary side than its safety distance (the
 # autorouter only knew the matrix of the stage-1 rule set, which has no row for earth against the low-voltage and the Default class)
 REPAIR_TYPES = {'clearance', 'shorting_items', 'tracks_crossing', 'hole_clearance'}
-violating = collections.defaultdict(set); dangling = set()
-transaction += 1   # the items of the board belong to step 0: from here on they may be taken out
+violating = collections.defaultdict(set); dangling = set(); transaction += 1
 if drc_path and os.path.exists(drc_path):
     by_uuid = {it.uuid: index for index, it in enumerate(items) if it.uuid}
     for violation in json.load(open(drc_path, encoding='utf-8')).get('violations', []):
@@ -728,7 +813,7 @@ for round_number in (1, 2, 3):   # again while joints are made: a joint that fai
     if not made_this_round or all(len(components(net)) < 2 for net, count in order): break
 
 # loose ends on the nets that were worked on: a track with a free end or a via that joins nothing is taken out (stubs of the rip-ups, leftovers of the autorouter)
-touched = {items[index].net for action, index in journal if action == 'remove'}
+touched = {items[index].net for action, index in journal if action == 'remove'} | {it.net for it in items[:original_count] if it.uuid in dangling}
 for net in sorted(touched):
     changed = True
     while changed:
@@ -755,16 +840,17 @@ for it in items[original_count:]:
     if not it.alive: continue
     if it.kind == 'track':
         added_text.append(f'\t(segment\n\t\t(start {tidy(it.ends[0][0])} {tidy(it.ends[0][1])})\n\t\t(end {tidy(it.ends[1][0])} {tidy(it.ends[1][1])})\n\t\t(width {tidy(it.width)})\n\t\t(layer "{it.layers[0]}")\n\t\t(net "{it.net}")\n\t\t(uuid "{uuid.uuid4()}")\n\t)')
-    else:
+    elif it.kind == 'via':
         added_text.append(f'\t(via\n\t\t(at {tidy(it.ends[0][0])} {tidy(it.ends[0][1])})\n\t\t(size {tidy(it.size)})\n\t\t(drill {tidy(class_via.get(class_of(it.net), (0.6, 0.3))[1])})\n\t\t(layers "{COPPER[0]}" "{COPPER[-1]}")\n\t\t(net "{it.net}")\n\t\t(uuid "{uuid.uuid4()}")\n\t)')
 open(out_path, 'w', encoding='utf-8').write(body.rstrip()[:-1].rstrip() + ('\n' + '\n'.join(added_text) if added_text else '') + '\n)\n')
-all_joints = [joint for entry in list(report['nets'].values()) + [repair for repair in report['repairs'] if repair['kept']] for joint in entry['joints']]
+all_joints = [joint for entry in list(report['nets'].values()) + [step for step in report['repairs'] + report['pours'] if step['kept']] for joint in entry['joints']]
 below_class = sum(1 for joint in all_joints if joint.get('below_class'))
 failed = sum(1 for joint in all_joints if 'failed' in joint)
 plain = sum(1 for joint in all_joints if joint.get('plain_distances'))
 report['summary'] = {'nets_with_open_connections': len(open_nets), 'joints_needed': open_before, 'joints_made': joined, 'open_after': open_after, 'failed_attempts': failed,
                      'joined_below_class_values': below_class, 'joined_with_plain_distances': plain, 'already_connected': already, 'zero_length_tracks_removed': len(tiny_segments), **statistics, 'seconds': round(time.time() - started)}
 if report_path: json.dump(report, open(report_path, 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
-print('rescue: joints needed %d, made %d (%d below the class width / base clearance or with a via on a high-voltage branch, %d without the strict distances), still open %d; rip-ups kept %d (items ripped %d), undone %d; repairs kept %d (items taken out %d), undone %d; %d s'
+print('rescue: joints needed %d, made %d (%d below the class width / base clearance or with a via on a high-voltage branch, %d without the strict distances), still open %d; rip-ups kept %d (items ripped %d), undone %d; repairs kept %d (items taken out %d), undone %d; pours cleared %d (items taken out %d), undone %d; %d s'
       % (open_before, joined, below_class, plain, open_after, statistics['rip-ups kept'], statistics['items ripped'], statistics['rip-ups undone'],
-         statistics['repairs kept'], statistics['items removed for repair'], statistics['repairs undone'], time.time() - started))
+         statistics['repairs kept'], statistics['items removed for repair'], statistics['repairs undone'],
+         statistics['pours cleared'], statistics['items taken out of pours'], statistics['pour clearings undone'], time.time() - started))

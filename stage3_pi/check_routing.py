@@ -39,8 +39,11 @@ for fp in find(root, 'footprint'):
         px, py = float(find(pd, 'at')[0][1]), float(find(pd, 'at')[0][2]); size = find(pd, 'size')[0]
         layers = find(pd, 'layers')[0][1:]
         copper = ['F.Cu', 'B.Cu', 'In1.Cu', 'In2.Cu'] if any(l in ('*.Cu',) for l in layers) else [l for l in layers if l.endswith('.Cu')]
+        reach = max(float(size[1]), float(size[2])) / 2
+        if pd[3] == 'custom':   # the copper is in the primitives: reach = their farthest point from the pad position
+            reach = max([reach] + [math.hypot(float(q[1]), float(q[2])) for prim in (find(pd, 'primitives') or [[]])[0][1:] if isinstance(prim, list) for q in find(find(prim, 'pts')[0], 'xy')] if find(pd, 'primitives') else [reach])
         pads.append(dict(ref=ref, num=pd[1], net=net, x=fx + px * math.cos(a) + py * math.sin(a), y=fy - px * math.sin(a) + py * math.cos(a),
-                         reach=max(float(size[1]), float(size[2])) / 2, layers=copper))
+                         reach=reach, layers=copper))
 segments = [dict(net=net_name(s), layer=find(s, 'layer')[0][1], width=float(find(s, 'width')[0][1]),
                  a=(float(find(s, 'start')[0][1]), float(find(s, 'start')[0][2])), b=(float(find(s, 'end')[0][1]), float(find(s, 'end')[0][2]))) for s in find(root, 'segment')]
 vias = [dict(net=net_name(v), x=float(find(v, 'at')[0][1]), y=float(find(v, 'at')[0][2]), size=float(find(v, 'size')[0][1]),

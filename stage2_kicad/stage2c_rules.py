@@ -116,6 +116,7 @@ for index, (name, (width, via, drill)) in enumerate(CLASSES.items()):
 template['net_settings']['classes'] = classes
 _rules = template['board']['design_settings']['rules']   # the checker minimums follow the smallest class values (relaxed widths / vias are not errors by themselves)
 _rules['min_track_width'] = min(_rules['min_track_width'], min(c[0] for c in CLASSES.values()))
+if os.environ.get('MIN_TRACK_WIDTH_MM'): _rules['min_track_width'] = min(_rules['min_track_width'], float(os.environ['MIN_TRACK_WIDTH_MM']))   # completion step: a stretch may be narrower than its class
 _rules['min_via_diameter'] = min(_rules['min_via_diameter'], min(c[1] for c in CLASSES.values()))
 _rules['min_through_hole_diameter'] = min(_rules['min_through_hole_diameter'], min(c[2] for c in CLASSES.values()))
 template['net_settings']['netclass_assignments'] = {}

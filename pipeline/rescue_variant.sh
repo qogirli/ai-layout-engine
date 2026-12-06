@@ -24,7 +24,7 @@ if [ -n "$preset" ]; then
     eval "$($PY -c "
 import json, shlex, sys
 preset = json.load(open('rules/route_presets.json', encoding='utf-8'))[sys.argv[1]]
-names = {'class_widths': 'CLASS_WIDTHS', 'class_vias': 'CLASS_VIAS', 'clearances': 'CLEARANCES', 'base_clearance': 'BASE_CLEARANCE_MM', 'edge_clearances': 'EDGE_CLEARANCES',
+names = {'class_widths': 'CLASS_WIDTHS', 'class_vias': 'CLASS_VIAS', 'clearances': 'CLEARANCES', 'base_clearance': 'BASE_CLEARANCE_MM', 'edge_clearances': 'EDGE_CLEARANCES', 'min_track_width': 'MIN_TRACK_WIDTH_MM',
          'rescue_preferred': 'RESCUE_PREFERRED'}
 for key, name in names.items():
     if key in preset: print('export %s=%s' % (name, shlex.quote(preset[key] if isinstance(preset[key], str) else json.dumps(preset[key]))))
@@ -55,7 +55,7 @@ for round in $(seq 1 "$rounds"); do
     note "round $round: $(grep '^rescue: joints' "$out/rescue_round$round.log" | tail -1); DRC open connections $before -> $after"
     current=$next
     [ "$after" = 0 ] && break
-    grep -q 'joints needed [0-9]*, made 0 ' "$out/rescue_round$round.log" && break
+    grep -Eq 'joints needed [0-9]+, made 0 .*repairs kept 0 .*pours cleared 0 ' "$out/rescue_round$round.log" && break   # nothing changed: another round finds the same
 done
 cp "stage2_kicad/$current.kicad_pcb" "$out/${name}_rescued.kicad_pcb"; cp "logs/drc_$current.json" "$out/drc_${name}_rescued.json"
 for s in kicad_pro kicad_dru; do cp "stage2_kicad/$current.$s" "$out/${name}_rescued.$s"; done
