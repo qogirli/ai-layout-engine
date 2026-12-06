@@ -13,7 +13,7 @@ two layers together with vias before and after it: the current divides over two 
     of other nets on the outer layer next to it (0.2 mm of board lie between the two), the whole of it on every layer for a pair with an isolation
     distance, 1 mm to the board edge, holes and keepout areas;
   - at each end of the neck vias on a 1.3 mm lattice join the stack and the pour, nearest to the neck first: as many as half of the current of the
-    trunk needs at 0.6 A a via (at least six) where they fit, and no joint with fewer than that current needs at 1.4 A a via; a via keeps the preferred
+    trunk needs at 0.6 A a via (at least six) where they fit, and no joint with fewer than two; a via keeps the preferred
     distances on every layer and does not cut a plane in two (the rules of the step that adds vias to the arrays). An array of the net that stands
     at an end already, and a plated-through pad of the net under the stack, join the layers as well. A stack is laid only if two of its joints
     have the neck between them (else it would be no second way past the neck).
@@ -158,7 +158,7 @@ for part, index, fill in sorted(found, key=lambda entry: (-round(entry[0].area, 
             # the ends: the wide pour before and after the neck, under the stack
             joints = []; vias_here = []; cuts_here = {}; row['ends'] = []; blocked.clear()   # joints: (point, vias) of every place that joins the stack to the pour
             share = amps.get(net, 0.0) / 2   # the stack is taken to carry up to half of the current of the trunk: its joints need the vias for that
-            most = max(PER_END, math.ceil(share / 0.6)); least = max(2, math.ceil(share / 1.4))   # (the step that adds vias by the simulated current comes after this one)
+            most = max(PER_END, math.ceil(share / 0.6)); least = 2   # as many as fit up to that; two make a joint (the step that adds vias by the simulated current comes after this one)
             for end in [piece for piece in polygons(corridor.difference(part.buffer(0.2, 8))) if piece.area >= 1.0]:
                 under = end.intersection(stack); usable = under.buffer(-(VIA / 2 + 0.25), 8)
                 there = [items[other].ends[0] for other in nearby(under) if items[other].alive and items[other].kind == 'via' and items[other].net == net and under.contains(Point(items[other].ends[0]))] if not under.is_empty else []
