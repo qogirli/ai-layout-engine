@@ -43,7 +43,7 @@ from shapely.ops import unary_union, nearest_points
 items, clearance_of, outline, holes, nearby, zone_outlines = (env[k] for k in ('items', 'clearance_of', 'outline', 'holes', 'nearby', 'zone_outlines'))
 HOLE_CLEARANCE, largest_clearance = env['HOLE_CLEARANCE'], env['largest_clearance']
 env['rebuild_tree']()
-STEP, EDGE, MARGIN, SLIVER, SLOT, SMALL_BAND, OWN_GAP = 0.5, 1.0, 0.05, 0.3, 0.3, 0.2, 0.3
+STEP, EDGE, MARGIN, SLIVER, SLOT, SMALL_BAND, OWN_GAP = 0.5, 1.0, 0.05, 0.8, 0.3, 0.2, 0.3
 wanted_width = {}
 for trunk in trunks.get('trunks', []): wanted_width[trunk['net']] = max(wanted_width.get(trunk['net'], 0.0), float(trunk['width_mm']) * FACTOR)
 inside = outline.buffer(-EDGE) if outline is not None else None
@@ -92,7 +92,8 @@ for index in order:
         band = [piece for piece in polygons(wider.difference(at_least)) if piece.area >= SMALL_BAND]   # the corners of a wide part are no band
         if band: grown = grown.union(unary_union(band).buffer((target - (below + width) / 2) / 2, 8).intersection(allowed))
         wider = at_least; below = width
-    grown = grown.buffer(-SLIVER, 8).buffer(SLIVER, 8).intersection(allowed.union(shape)).union(shape)
+    sliver = min(SLIVER, target / 4)   # horns and teeth thinner than twice this are cut off (a pour with a ragged edge); a thin trunk keeps its thin gain
+    grown = grown.buffer(-sliver, 8).buffer(sliver, 8).intersection(allowed.union(shape)).union(shape)
     grown = unary_union([piece for piece in polygons(grown) if piece.intersects(shape)])
     for _ in range(40):   # a zone keeps one simple outline: a hole gets a slot to the outside
         piece = max(polygons(grown), key=lambda p: p.area)
