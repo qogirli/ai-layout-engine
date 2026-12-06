@@ -10,7 +10,7 @@ Pass 2 routes the rest around the pass-1 copper, which must not move:
   marks every wire and via already in the (wiring ...) section as (type protect).
 Critical nets = nets of the same-net pairs in rules/placement_constraints.json plus the power-loop nets below, plus the nets of the route feedback
 (env EXTRA_CRITICAL_NETS, comma list: nets that broke the detour / via limits C12 / C13 in the previous routed board, so that the next route lays them
-first on the free board instead of last around everything else), minus the ground planes (PGND / SGND go to the In1 planes through vias) and nets with
+first on the free board instead of last around everything else), minus the ground planes (PGND / SGND go to the In1 planes through vias; env PASS1_PLANE_NETS brings some of them back) and nets with
 more than MAX_PINS pins."""
 import sys, re, json, os
 
@@ -42,6 +42,12 @@ def critical(source, destination, constraints_path):
     feedback = {n for n in os.environ.get('EXTRA_CRITICAL_NETS', '').split(',') if n}
     nets |= feedback
     keep = {n for n in nets if n not in EXCLUDED and pin_count.get(n, 0) <= MAX_PINS}
+    # PASS1_PLANE_NETS (comma list, e.g. PGND): ground-plane nets that are routed in pass 1 anyway. Every pad of such a net needs its own via to the plane (1.0 mm
+    # for PGND); in pass 2 the signals have filled the free spaces by then (12-06: 10 - 17 unrouted PGND pads per board, all beside decoupling capacitors of the
+    # MCU zone), in pass 1 the board is still empty and the vias find their room first.
+    plane_first = {n for n in os.environ.get('PASS1_PLANE_NETS', '').split(',') if n and n in pin_count}
+    keep |= plane_first
+    if plane_first: print(f'plane nets routed in pass 1: {len(plane_first)} ({sum(pin_count[n] for n in plane_first)} pins)')
     if feedback: print(f'route feedback: {len(feedback)} nets asked for, {len(feedback & keep)} routed in pass 1 (the rest is a ground plane net or has more than {MAX_PINS} pins)')
     network = text.index('(network')
     network_end = matching_paren(text, network)

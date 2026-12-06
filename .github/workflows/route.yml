@@ -18,6 +18,15 @@ on:
       data_ref:
         description: 私有数据仓库的分支
         default: master
+      out_suffix:
+        description: 结果文件夹名的后缀（同一个布局另跑一种布线设置时用，结果写进 variant_<tag><后缀>，不覆盖前一次）
+        default: ""
+      pass1_plane_nets:
+        description: 第一遍也先布的地平面网络（逗号分隔，例如 PGND）：每个焊盘要自己的过孔，趁板子还空时先布
+        default: ""
+      pour_inset:
+        description: 铜皮禁布区向内缩进 mm（-1 = 不加禁布区）
+        default: "0.8"
 
 permissions:
   contents: read
@@ -52,9 +61,12 @@ jobs:
         env:
           PUBLISH_BRANCH: ${{ inputs.data_ref }}
           ISOLATION_RULE: ${{ inputs.isolation_rule }}
+          ROUTE_OUT_SUFFIX: ${{ inputs.out_suffix }}
+          PASS1_PLANE_NETS: ${{ inputs.pass1_plane_nets }}
+          POUR_KEEPOUT_INSET_MM: ${{ inputs.pour_inset }}
         run: bash engine/pipeline/route_variant.sh data "${{ matrix.variant }}" "${{ inputs.passes1 }}" "${{ inputs.passes2 }}"
       - name: 结果推回私有仓库
         if: always()
         run: |
           variant="${{ matrix.variant }}"; tag=${variant/:/_}
-          bash engine/pipeline/publish_results.sh data "${{ inputs.data_ref }}" "布线 方案 ${{ matrix.variant }}：GitHub Actions 运行 ${{ github.run_id }} 的结果" "results/stage4/variant_$tag"
+          bash engine/pipeline/publish_results.sh data "${{ inputs.data_ref }}" "布线 方案 ${{ matrix.variant }}：GitHub Actions 运行 ${{ github.run_id }} 的结果" "results/stage4/variant_$tag${{ inputs.out_suffix }}"
