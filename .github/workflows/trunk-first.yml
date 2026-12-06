@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       variants:
-        description: 输入区方案列表（下扩 mm:J7/J6 出线环 mm），JSON 数组；"10:3:resume" 从反馈步重做全板布局，"10:3:tail" 只重做 CP15 板和主干走线（保留已完成的全板布局），"10:3:from=Z5" 保留 Z5 之前各分区的位置、从 Z5 起重放，再做 CP15 板和主干走线，"10:3:only=TP3+TP4" 局部重放：只重新放这几个器件（所在分区由 zone_override 决定），其余器件原位不动，再做 CP15 板和主干走线
+        description: 输入区方案列表（下扩 mm:J7/J6 出线环 mm），JSON 数组；"10:3:resume" 从反馈步重做全板布局，"10:3:tail" 只重做 CP15 板和主干走线（保留已完成的全板布局），"10:3:from=Z5" 保留 Z5 之前各分区的位置、从 Z5 起重放，再做 CP15 板和主干走线，"10:3:only=@NAME" 局部重放：只重新放私有数据仓库 rules/local_replace.json 里 NAME 那张清单上的器件（器件名只写在私有仓库里；清单项可以是器件名，或 "器件名~10" = 该器件和 10 mm 内的所有器件；所在分区由 zone_override 决定），其余器件原位不动，再做 CP15 板和主干走线
         default: '["8:3","8:2","10:3","10:2"]'
       data_ref:
         description: 私有数据仓库的分支
