@@ -256,6 +256,9 @@ for net, members in groups:
                  'worst_via_amps': round(worst, 2), 'layers_joined': joined, 'on_one_lattice': on_lattice, 'ties': tied, 'outline_patches': extended, 'added_at': added, 'refused': dict(refusals), 'refused_at': [[reason, list(at)] for reason, at in refused_at]})
 
 # ---- the board file: a new via is the text of a via of its group with another place; a tie is a track of the via width
+# FREE (12-06): a via without the mark "free" takes the net of the copper it touches when KiCad reads the board. A new via in a patch touches nothing of
+# its own net before the refill, only the old fill of the inner plane it passes: three vias of a mains net came back as vias of the ground plane, 0.5 mm
+# from their neighbours. A free via keeps the net that is written.
 text = open(board_path, encoding='utf-8').read()
 tidy = lambda value: f'{value:.4f}'.rstrip('0').rstrip('.')
 fresh = lambda *parts: str(uuid.uuid5(uuid.NAMESPACE_OID, ':'.join(str(part) for part in parts)))
@@ -282,6 +285,7 @@ for net, point, template in new_vias:
     if start < 0 or block_end(start + 2) < at: unwritten += 1; continue
     block = text[start:block_end(start + 2)]
     block = re.sub(r'\(at [-0-9.]+ [-0-9.]+\)', '(at %s %s)' % (tidy(point[0]), tidy(point[1])), block, count=1).replace('(uuid "%s")' % template, '(uuid "%s")' % fresh('via', net, *point))
+    if '(free ' not in block: block = block.replace('\n\t\t(net "', '\n\t\t(free yes)\n\t\t(net "', 1)   # a free via keeps its net (see FREE below)
     pieces.setdefault(template, []).append(block)
 for net, layer, a, b, template in new_ties:
     pieces.setdefault(template, []).append('\n\t(segment\n\t\t(start %s %s)\n\t\t(end %s %s)\n\t\t(width %s)\n\t\t(layer "%s")\n\t\t(net "%s")\n\t\t(uuid "%s")\n\t)'

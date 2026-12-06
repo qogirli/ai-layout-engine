@@ -236,7 +236,8 @@ for net, layer, shape, index, name in new_zones:
     block = block.replace('(layer "%s")' % key[1], '(layer "%s")' % layer, 1).replace('(name "%s")' % key[0], '(name "%s")' % name, 1)
     block = re.sub(r'\(uuid "[^"]*"\)', '(uuid "%s")' % fresh('stack', name), block, count=1)
     insertions.append((end, block))
-via_text = ''.join('\n\t(via\n\t\t(at %s %s)\n\t\t(size %s)\n\t\t(drill %s)\n\t\t(layers "%s" "%s")\n\t\t(net "%s")\n\t\t(uuid "%s")\n\t)'
+# the vias are written as free vias: a via without that mark takes the net of the copper it touches when KiCad reads the board (the old fill of a plane)
+via_text = ''.join('\n\t(via\n\t\t(at %s %s)\n\t\t(size %s)\n\t\t(drill %s)\n\t\t(layers "%s" "%s")\n\t\t(free yes)\n\t\t(net "%s")\n\t\t(uuid "%s")\n\t)'
                    % (tidy(x), tidy(y), tidy(VIA), tidy(DRILL), COPPER[0], COPPER[-1], net, fresh('stack via', net, x, y)) for net, (x, y) in new_vias)
 first_zone = min((start for start, end in blocks.values()), default=-1)
 if via_text and first_zone >= 0: insertions.append((first_zone, via_text))
