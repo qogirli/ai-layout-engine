@@ -1086,7 +1086,12 @@ def tidy_net(net, careful):
             done.update(chain)
             if len(chain) < 3: continue
             layer, width = it.layers[0], it.width
-            low = 1 if on_anchor(Point(points[0])) else 0; high = len(chain) - (1 if on_anchor(Point(points[-1])) else 0); i = low
+            low, high = 1, len(chain) - 1; i = low   # the first and the last segment of a chain stay: the exit of a pad / via, the arm of a junction
+            foreign = [(x, y) for (end_layer, x, y), group in ends_at.items() if end_layer == layer and any(member not in chain for member, _ in group)]   # ends of other tracks: one that sits on the middle of a segment is a T-junction
+            def turn(u, v):
+                lu, lv = math.hypot(*u), math.hypot(*v)
+                return 0.0 if lu < 1e-9 or lv < 1e-9 else math.degrees(math.acos(max(-1.0, min(1.0, (u[0] * v[0] + u[1] * v[1]) / (lu * lv)))))
+            def direction(p, q): return (q[0] - p[0], q[1] - p[1])
             while i <= high - 3:
                 accepted = None
                 for span in (60, 40, 24, 12, 8, 6, 4, 3):
@@ -1097,8 +1102,14 @@ def tidy_net(net, careful):
                     if math.hypot(dx, dy) < 0.05: continue
                     ways = [[a, b]] if diagonal < 0.02 or math.hypot(*rest) < 0.02 else [[a, (a[0] + rest[0], a[1] + rest[1]), b], [a, (a[0] + sx * diagonal, a[1] + sy * diagonal), b]]
                     old_way = LineString(points[i:j + 1]); ways.sort(key=lambda way: max(old_way.distance(Point(p)) for p in way))   # the one nearer to the old way first
+                    if outline is not None and old_way.distance(outline.boundary) < EDGE_NEAR + 0.2: continue   # a run at a pinch point beside the board edge stays as it was laid
+                    minx, miny, maxx, maxy = old_way.bounds
+                    if any(minx - 0.05 <= x <= maxx + 0.05 and miny - 0.05 <= y <= maxy + 0.05 and old_way.distance(Point(x, y)) < 0.02 and math.dist((x, y), a) > 0.02 and math.dist((x, y), b) > 0.02 for x, y in foreign): continue   # a branch hangs on this run
                     for way in ways:
                         if outline is not None and LineString(way).distance(outline.boundary) < min(EDGE_PREFERRED, old_way.distance(outline.boundary)) - 1e-6: continue
+                        # no sharper bend at the two ends than a 45 degree one (or than the one that was there)
+                        if turn(direction(points[i - 1], a), direction(way[0], way[1])) > max(45.5, turn(direction(points[i - 1], a), direction(a, points[i + 1])) + 0.5): continue
+                        if turn(direction(way[-2], way[-1]), direction(b, points[j + 1])) > max(45.5, turn(direction(points[j - 1], b), direction(b, points[j + 1])) + 0.5): continue
                         fixed, soft = exact_conflicts(net, [('seg', layer, way[s], way[s + 1]) for s in range(len(way) - 1)], width + 0.04, 0.6, 0.0, True)
                         if fixed or soft: continue
                         mark = len(journal)
