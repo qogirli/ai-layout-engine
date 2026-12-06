@@ -25,9 +25,7 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: trunk-first
-  cancel-in-progress: false
+# no concurrency group: runs of different variants are independent (each writes its own result folder); keep at most 10 jobs running at the same time by hand
 
 jobs:
   variant:
