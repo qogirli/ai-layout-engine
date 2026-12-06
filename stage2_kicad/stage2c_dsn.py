@@ -108,5 +108,60 @@ if boundary_match:
         edge_note = f'{edge_shrink_mm} mm inwards, {len(inner.exterior.coords) - 1} points (was {len(outline.exterior.coords) - 1})'
     except Exception as error:   # no shapely, odd outline: keep the exported one
         edge_note = f'not done: {error}'
+# Trunk pours as obstacles (12-06). Freerouting reads a DSN (plane ...) as a conduction area that is NOT an obstacle for the other nets (Structure.java:
+# insert_conduction_area(..., is_obstacle = false)): in the 12-06 route runs 100-200 foreign track pieces and vias lay inside the pours, and the zone
+# filler then cut the pours to pieces (PI islands, peaks of 20-30 A/mm). So every trunk zone (name trunk_*) becomes a keepout on its own layer as well, which
+# blocks the tracks and vias of every net. The keepout is pulled inwards by POUR_KEEPOUT_INSET_MM (default 0.8 mm; -1 = off): a branch track of the pour's own
+# net (0.6 - 1.0 mm wide) still reaches the rim of the plane, which stays in the DSN, so the pads inside the pour keep counting as connected. The keepout
+# has the default clearance class (kicad_default), which carries the 6 mm rule against the isolated secondary. Only counts are printed (public Action
+# log); the pads of other nets whose centre lies inside a keepout (they cannot be routed out any more) go to keepout_report.json beside the DSN.
+inset_mm = float(os.environ.get('POUR_KEEPOUT_INSET_MM', '0.8'))
+keepout_note = 'off'
+if inset_mm >= 0:
+    try:
+        from shapely.geometry import Polygon, Point
+        board_text = board_path.read_text(encoding='utf-8')
+        copper_layer_names = {'F.Cu': layer_names[0], 'B.Cu': layer_names[-1]}
+        keepouts, pour_count, several_outlines, tiny_parts, blocked_pads = [], 0, 0, 0, []
+        keepout_area = 0.0
+        def ring_text(ring):   # DSN: micrometres, y upwards (the KiCad board has y downwards); a polygon is closed implicitly
+            return ' '.join(f'{x * 1000:.1f} {-y * 1000:.1f}' for x, y in list(ring.coords)[:-1])
+        for zone_match in re.finditer(r'\n\t\(zone\n(.*?)\n\t\)(?=\n)', board_text, re.S):
+            body = zone_match.group(1)
+            name_match, layer_match = re.search(r'\(name "([^"]*)"\)', body), re.search(r'\(layer "([^"]+)"\)', body)
+            net_match = re.search(r'\(net "([^"]*)"\)', body)
+            if not (name_match and layer_match and net_match) or not name_match.group(1).startswith('trunk_') or layer_match.group(1) not in copper_layer_names: continue
+            outline_starts = [m.start() for m in re.finditer(r'\(polygon\b', body)]
+            if len(outline_starts) != 1:
+                several_outlines += 1; continue   # a zone with holes / several outlines is not written by apply_trunks.py; leave it as a plane only
+            outline_text = body[outline_starts[0]:matching_paren(body, outline_starts[0]) + 1]
+            points = [(float(a), float(b)) for a, b in re.findall(r'\(xy ([\d.\-]+) ([\d.\-]+)\)', outline_text)]
+            pour = Polygon(points)
+            if not pour.is_valid: pour = pour.buffer(0)
+            inner = pour.buffer(-inset_mm).simplify(0.02)
+            parts = [inner] if inner.geom_type == 'Polygon' else list(getattr(inner, 'geoms', []))
+            pour_count += 1
+            layer_token = f'"{copper_layer_names[layer_match.group(1)]}"'
+            for part in parts:
+                if part.geom_type != 'Polygon' or part.area < 0.5:
+                    tiny_parts += 1; continue
+                holes = ''.join(f'\n      (window (polygon {layer_token} 0  {ring_text(hole)}))' for hole in part.interiors)
+                keepouts.append(f'    (keepout "pour_{len(keepouts)}"\n      (polygon {layer_token} 0  {ring_text(part.exterior)}){holes}\n    )')
+                keepout_area += part.area
+                layer_id = board.GetLayerID(layer_match.group(1))
+                for footprint in board.Footprints():
+                    for pad in footprint.Pads():
+                        if pad.GetNetname() == net_match.group(1) or not pad.IsOnLayer(layer_id): continue
+                        position = pad.GetPosition()
+                        if part.contains(Point(position.x / 1e6, position.y / 1e6)):
+                            blocked_pads.append({'pad': f'{footprint.GetReference()}-{pad.GetNumber()}', 'net': pad.GetNetname(), 'pour': name_match.group(1)})
+        if keepouts:
+            boundary_start = text.index('(boundary')
+            boundary_end = matching_paren(text, boundary_start)
+            text = text[:boundary_end + 1] + '\n' + '\n'.join(keepouts) + text[boundary_end + 1:]
+        dsn_path.with_name('keepout_report.json').write_text(json.dumps({'inset_mm': inset_mm, 'keepouts': len(keepouts), 'area_mm2': round(keepout_area, 1), 'pads_of_other_nets_inside': blocked_pads}, indent=1), encoding='utf-8')
+        keepout_note = f'{len(keepouts)} keepouts from {pour_count} pours (inset {inset_mm} mm, {keepout_area:.0f} mm2, {tiny_parts} thin parts dropped, {several_outlines} zones left as planes), {len(blocked_pads)} pads of other nets with the centre inside'
+    except Exception as error:   # no shapely, odd zone: the DSN keeps the planes only
+        keepout_note = f'not done: {error}'
 dsn_path.write_text(text, encoding='utf-8')
-print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', OUTER_LAYERS, restricted, '| isolation rule pseudo nets:', iso_nc_pins, '| router outline shrink:', edge_note)
+print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', OUTER_LAYERS, restricted, '| isolation rule pseudo nets:', iso_nc_pins, '| router outline shrink:', edge_note, '| pour keepouts:', keepout_note)

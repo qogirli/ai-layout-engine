@@ -61,7 +61,8 @@ route() {   # dsn ses passes [ignored classes]
 }
 work=stage2_kicad/work/$tname; board=stage2_kicad/cand_$tname.kicad_pcb
 $KICAD_PYTHON stage2_kicad/stage2c_dsn.py "$board" "$work/full.dsn" > "$out/dsn_pass1.log" 2>&1
-cp "$work/full.dsn" "$out/full.dsn"
+cp "$work/full.dsn" "$out/full.dsn"; cp "$work/keepout_report.json" "$out/" 2>/dev/null
+note "$(grep -o 'pour keepouts: .*' "$out/dsn_pass1.log" | head -1)"
 note "DSN: $(grep -c "(plane" "$work/full.dsn") plane entries, $(grep -c "(use_layer" "$work/full.dsn") use_layer entries, $(grep -c "NC_" "$work/full.dsn") pseudo-net lines (isolation rule ${ISOLATION_RULE:-0})"
 # route feedback (C12 / C13): results/stage3/CP15/variant_<tag>/route_feedback.json {"critical_nets": [...]} = nets that broke the detour / via limits in the previous
 # routed board of this placement; pass 1 lays them first on the free board. Only the count goes to the (public) log.
@@ -87,6 +88,9 @@ note "routed board DRC done"
 # 3. checks on the routed board: C12 detour, C13 vias, then the DC power-integrity simulation on the filled board
 $PY stage3_pi/check_routing.py "stage2_kicad/${tname}_routed.kicad_pcb" "$out/check_routing.json" > "$out/check_routing.txt" 2>&1
 note "routing checks done"
+# foreign tracks / vias inside the trunk pours (the filler cuts the pours around them); the first line holds counts only
+$PY "$pipeline_dir/pour_crossings.py" "stage2_kicad/${tname}_routed.kicad_pcb" "$out/pour_crossings.txt" > /dev/null 2>&1
+note "$(head -1 "$out/pour_crossings.txt" 2>/dev/null)"
 $KICAD_PYTHON stage3_pi/fill_zones.py "stage2_kicad/${tname}_routed.kicad_pcb" "$out/${tname}_routed_filled.kicad_pcb" > "$out/fill.log" 2>&1
 $PY stage3_pi/dc_pi_sim.py "$out/${tname}_routed_filled.kicad_pcb" "$out/pi" > "$out/pi.log" 2>&1
 rm -f "$out/${tname}_routed_filled.kicad_pcb"
