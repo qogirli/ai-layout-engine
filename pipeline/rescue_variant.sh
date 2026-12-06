@@ -86,6 +86,22 @@ if [ -n "${GROW_POURS:-}" ]; then
         note "pour widening wrote no board (see grow_pours.log)"
     fi
 fi
+# more vias for the via groups of the trunks that carry too much current per via (MORE_VIAS: amps per via the groups are filled up to). The current of
+# every via comes from the simulation of the board as it stands; kept only if the refill leaves everything connected and no error to repair
+if [ -n "${MORE_VIAS:-}" ]; then
+    more=${name}_vias
+    $PY stage3_pi/dc_pi_sim.py "stage2_kicad/$current.kicad_pcb" "$out/pi_before_vias" > "$out/pi_before_vias.log" 2>&1
+    $PY "$pipeline_dir/more_array_vias.py" "stage2_kicad/$current.kicad_pcb" "stage2_kicad/$more.kicad_pcb" --trunks rules/power_trunks.json --pi "$out/pi_before_vias/dc_pi_results.json" \
+        --per-via "$MORE_VIAS" --report "$out/more_array_vias.json" --verify > "$out/more_array_vias.log" 2>&1
+    if [ -f "stage2_kicad/$more.kicad_pcb" ] && ! grep -q 'verify FAILED' "$out/more_array_vias.log"; then
+        sidecars "$current" "$more"; refill "$more"
+        echo "== after vias were added to the arrays" >> "$out/drc_summary.txt"; drc_summary "logs/drc_$more.json" | tee -a "$out/drc_summary.txt"
+        note "$(grep '^more array vias:' "$out/more_array_vias.log" | tail -1); DRC open connections $(open_count "$more"), errors to repair $(fixable_count "$more")"
+        if [ "$(open_count "$more")" = 0 ] && [ "$(fixable_count "$more")" = 0 ]; then current=$more; else note "added vias not kept"; fi
+    else
+        note "the via step wrote no board (see more_array_vias.log)"
+    fi
+fi
 cp "stage2_kicad/$current.kicad_pcb" "$out/${name}_rescued.kicad_pcb"; cp "logs/drc_$current.json" "$out/drc_${name}_rescued.json"
 for s in kicad_pro kicad_dru clearance_matrix.json; do cp "stage2_kicad/$current.$s" "$out/${name}_rescued.$s"; done
 

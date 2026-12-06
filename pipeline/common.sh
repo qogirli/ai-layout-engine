@@ -41,7 +41,7 @@ names = {'class_widths': 'CLASS_WIDTHS', 'class_vias': 'CLASS_VIAS', 'clearances
          'plane_zone_clearance': 'PLANE_ZONE_CLEARANCE_MM', 'edge_shrink': 'EDGE_SHRINK_MM', 'pour_guard': 'POUR_GUARD', 'smd_via_keepout': 'SMD_VIA_KEEPOUT_MM',
          'rescue_edge_preferred': 'RESCUE_EDGE_PREFERRED', 'rescue_protect_pours': 'RESCUE_PROTECT_POURS', 'pad_pair_nudge': 'PAD_PAIR_NUDGE_MM',
          'clearance_floors': 'CLEARANCE_FLOORS', 'rescue_mid_distance': 'RESCUE_MID_DISTANCE', 'rescue_rippable_node_width': 'RESCUE_RIPPABLE_NODE_WIDTH',
-         'replace_plan': 'REPLACE_PLAN', 'rescue_rejoin_margins': 'RESCUE_REJOIN_MARGINS', 'rescue_rip_high_voltage': 'RESCUE_RIP_HIGH_VOLTAGE', 'grow_pours': 'GROW_POURS'}
+         'replace_plan': 'REPLACE_PLAN', 'rescue_rejoin_margins': 'RESCUE_REJOIN_MARGINS', 'rescue_rip_high_voltage': 'RESCUE_RIP_HIGH_VOLTAGE', 'grow_pours': 'GROW_POURS', 'more_array_vias': 'MORE_VIAS'}
 for key, name in names.items():
     if key in preset: print('export %s=%s' % (name, shlex.quote(preset[key] if isinstance(preset[key], str) else json.dumps(preset[key]))))
 " "$1")" || return 1
