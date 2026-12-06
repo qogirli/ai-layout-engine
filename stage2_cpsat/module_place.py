@@ -829,6 +829,23 @@ while QUEUE:
     if os.environ.get('HINT_FIX'): solver.parameters.fix_variables_to_their_hinted_value = True   # test: is the hint feasible in this model?
     if os.environ.get('LADDER_CORE'): solver.parameters.num_workers = 1
     status = solver.solve(m)
+    def hint_from(solution):
+        m.clear_hints()
+        for r in refs:
+            for c in V[r]['o']: m.add_hint(c, solution.value(c))
+            m.add_hint(V[r]['x'], solution.value(V[r]['x'])); m.add_hint(V[r]['y'], solution.value(V[r]['y']))
+            for flag, g in V[r]['inzone']: m.add_hint(flag, solution.value(flag))
+    if rescue_first and status == cp_model.FEASIBLE:
+        # 12-06 run 10: the 10 s first try of a hard zone DID find a placement (Z5 of 10:3: objective 21 M, every part on a pour corridor) and the zone kept
+        # it: improve it for the rest of the time with the placement as hint (the rescue below only runs when there was no solution at all)
+        try:
+            hint_from(solver)
+            again = cp_model.CpSolver(); again.parameters.max_time_in_seconds = main_seconds; again.parameters.num_workers = os.cpu_count() or 8
+            again_status = again.solve(m)
+            print(f'    improved the 10 s placement: {again.status_name(again_status)} {again.wall_time:.0f}s objective {again.objective_value if again_status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None} (was {solver.objective_value:.0f})', flush=True)
+            if again_status in (cp_model.OPTIMAL, cp_model.FEASIBLE) and again.objective_value <= solver.objective_value: solver, status = again, again_status
+        except Exception as error:
+            print('    improving the 10 s placement failed:', error, flush=True)
     if status == cp_model.UNKNOWN and not feasibility_only and RESCUE_SECONDS > 0:
         # no first solution within the limit (12-05: Z5 of 10:3 and 8:3, 44 parts, UNKNOWN after 176 s although the zone alone is feasible in seconds
         # without the objective): find any legal placement without the objective, then improve it from there. Nothing is relaxed.
@@ -839,11 +856,7 @@ while QUEUE:
             first_status = first.solve(m)
             print(f'    rescue without objective: {first.status_name(first_status)} {first.wall_time:.0f}s', flush=True)
             if first_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                m.clear_hints()
-                for r in refs:
-                    for c in V[r]['o']: m.add_hint(c, first.value(c))
-                    m.add_hint(V[r]['x'], first.value(V[r]['x'])); m.add_hint(V[r]['y'], first.value(V[r]['y']))
-                    for flag, g in V[r]['inzone']: m.add_hint(flag, first.value(flag))
+                hint_from(first)
                 m.clear_objective(); m.minimize(sum(terms))
                 second = cp_model.CpSolver(); second.parameters.max_time_in_seconds = main_seconds
                 second.parameters.num_workers = os.cpu_count() or 8
