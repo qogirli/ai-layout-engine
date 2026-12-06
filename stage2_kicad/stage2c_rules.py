@@ -15,7 +15,7 @@ Writes, next to the board:
   <board>.kicad_dru   the same clearance matrix as KiCad custom rules (for KiCad DRC)
   <board>.clearance_matrix.json   for stage2c_dsn_class_clearance.py (Freerouting DSN)
 usage: <KiCad python> stage2c_rules.py board.kicad_pcb"""
-import sys, json, copy, itertools
+import sys, os, json, copy, itertools
 from pathlib import Path
 import pcbnew
 
@@ -35,6 +35,11 @@ CLASSES = {
     'LogicRail': (0.5, 1.0, 0.5), 'ShuntKelvin': (0.3, 0.6, 0.3), 'LowVoltageSignal': (0.25, 0.6, 0.3),
     'IsolatedSecondary': (0.25, 0.6, 0.3), 'IsolationBridge': (0.25, 0.6, 0.3),
 }
+# CLASS_WIDTHS (env, JSON {class: mm}): routing experiments with other track widths per class, e.g. the R4 minimum (0.2 mm default class, 0.4 mm +5V, 0.6 mm
+# +24V / +15V / MCU_+15V) where QFP pins at 0.5 mm pitch leave no room for 0.25 - 0.8 mm tracks (12-06). A split class (BusMidpoint) takes its width from the same table.
+CLASS_WIDTH_OVERRIDES = json.loads(os.environ.get('CLASS_WIDTHS') or '{}')
+for _name, _width in CLASS_WIDTH_OVERRIDES.items():
+    if _name in CLASSES: CLASSES[_name] = (float(_width),) + CLASSES[_name][1:]
 BASE_CLEARANCE = 0.2
 FIXED_MEMBERS = {
     'Mains': ['AC_L', '$2N4377', 'AC_N', 'PL', 'PN', 'PL1', 'HEAT_L', 'HEAT_N'],
@@ -83,6 +88,8 @@ for other in CLASSES:
 # other DirectCurrentBus nets, in the KiCad rules as a net rule and in the DSN as its own class (stage2c_dsn.py reads "split_classes" from the matrix file);
 # against every other class it keeps the DirectCurrentBus values.
 SPLIT_CLASSES = [{'name': 'BusMidpoint', 'parent': 'DirectCurrentBus', 'nets': ['$2N4299'], 'to_parent_mm': 2.0}]
+for _split in SPLIT_CLASSES:
+    if _split['name'] in CLASS_WIDTH_OVERRIDES: _split['track_width_mm'] = float(CLASS_WIDTH_OVERRIDES[_split['name']])
 
 # ---- .kicad_pro
 project_path = board_path.with_suffix('.kicad_pro')

@@ -9,7 +9,7 @@
 set -u
 pipeline_dir=$(cd "$(dirname "$0")" && pwd)
 data=$(cd "$1" && pwd); variant=$2
-resume=${RESUME_FROM:-}; from_zone=; case "$variant" in *:resume) resume=feedback; variant=${variant%:resume};; *:tail) resume=tail; variant=${variant%:tail};; *:from=*) resume=feedback; from_zone=${variant##*:from=}; variant=${variant%:from=*};; esac   # "10:3:resume" = variant 10:3 from the feedback step on; "10:3:tail" = only the CP15 board and its trunks (the full placement is kept); "10:3:from=Z5" = the zones before Z5 stay as they were (plan23_sequential.json), Z5 and the later zones are placed again, then CP15 + trunks
+resume=${RESUME_FROM:-}; from_zone=; only_parts=; case "$variant" in *:resume) resume=feedback; variant=${variant%:resume};; *:tail) resume=tail; variant=${variant%:tail};; *:from=*) resume=feedback; from_zone=${variant##*:from=}; variant=${variant%:from=*};; *:only=*) resume=feedback; only_parts=${variant##*:only=}; only_parts=${only_parts//+/,}; from_zone=ONLY; variant=${variant%:only=*};; esac   # "10:3:resume" = variant 10:3 from the feedback step on; "10:3:tail" = only the CP15 board and its trunks (the full placement is kept); "10:3:from=Z5" = the zones before Z5 stay as they were (plan23_sequential.json), Z5 and the later zones are placed again, then CP15 + trunks; "10:3:only=TP3+TP4" = local re-place: only those parts are solved again (zone_override of the floorplan decides their zone), every other part stays where it was, then CP15 + trunks
 tag=${variant/:/_}
 PY=${PY:-python3}; export KICAD_PYTHON=${KICAD_PYTHON:-$PY} PYTHONUTF8=1 PYTHONUNBUFFERED=1
 out=$data/results/stage3/CP15/variant_$tag; work=$out/trunk_first; status=$out/status.txt; progress_path=results/stage3/CP15/variant_$tag
@@ -98,7 +98,25 @@ d = json.load(open(sys.argv[1])); status = d.get('failed_status', {})
 print(','.join(z for z in d.get('failed_zones', []) if '#' not in z and (sys.argv[2] != 'infeasible' or status.get(z, 'INFEASIBLE') == 'INFEASIBLE')))
 PYEOF
 }
-if [ -n "$from_zone" ]; then
+if [ "$from_zone" = ONLY ]; then
+    # local re-place (rule C14: only the small area that does not route): the named parts are solved again in their zone (zone_override), around every other
+    # part of the finished placement, which stays where it was (PRELOAD_PLACED); the corridors are soft as in the full placement
+    only_zones=$($PY - "$out/plan23_floorplan.json" "$out/plan23_before.json" "$only_parts" <<'PYEOF'
+import json, sys
+floorplan = json.load(open(sys.argv[1])); before = json.load(open(sys.argv[2]))['parts']; zones = []
+for ref in sys.argv[3].split(','):
+    zone = floorplan.get('zone_override', {}).get(ref) or (before.get(ref) or {}).get('home_zone') or (before.get(ref) or {}).get('zone', '')
+    zone = zone.split('#')[0]
+    if zone and zone not in zones: zones.append(zone)
+print(','.join(zones))
+PYEOF
+)
+    [ -n "$only_zones" ] || { note "cannot re-place $only_parts: zone not found"; exit 0; }
+    note "local re-place of $only_parts in $only_zones (every other part stays as it was)"
+    FLOORPLAN_PATCH="{\"only_parts\": [$(echo "$only_parts" | sed 's/[^,][^,]*/"&"/g')]}" PRELOAD_PLACED="$out/plan23_before.json" ONLY_ZONES=$only_zones STOP_ON_FAIL=1 SEQUENTIAL=1 $PY module_place.py "$out/plan23_floorplan.json" "$out/plan23_part.json" "${PLACE_SECONDS:-150}" > "$out/plan23_part.log" 2>&1
+    if [ ! -f "$out/plan23_part.json" ]; then note "local re-place of $only_parts: no result (see plan23_part.log)"; exit 0; fi
+    $PY "$pipeline_dir/merge_placements.py" "$out/plan23_before.json" "$out/plan23_part.json" "$out/plan23_sequential.json" "$only_zones" "$only_parts" > "$out/merge.log" 2>&1
+elif [ -n "$from_zone" ]; then
     # continue the placement: the zones before $from_zone are preloaded from the earlier result, the others solved again (no pre-check)
     only_zones=$($PY - "$out/plan23_floorplan.json" "$from_zone" <<'PYEOF'
 import json, sys

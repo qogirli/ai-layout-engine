@@ -30,6 +30,9 @@ on:
       pour_halo:
         description: 填 1 则市电 / 母线铜皮外面也加禁布区（外扩 = 规则间距 - 0.2 mm），自己网络的分支焊盘留门，让布线器不把别的网络放进铜皮的间距里（铺铜时不再被切口）
         default: "0"
+      class_widths:
+        description: 各类线宽（mm）的改写，JSON 对象，例如 {"Default":0.2,"LowVoltageSignal":0.2}；空 = 用 stage2c_rules.py 里的默认值。线宽下限见规则 R4（默认类 0.2 mm）
+        default: ""
 
 permissions:
   contents: read
@@ -68,6 +71,7 @@ jobs:
           PASS1_PLANE_NETS: ${{ inputs.pass1_plane_nets }}
           POUR_KEEPOUT_INSET_MM: ${{ inputs.pour_inset }}
           POUR_HALO: ${{ inputs.pour_halo }}
+          CLASS_WIDTHS: ${{ inputs.class_widths }}
         run: bash engine/pipeline/route_variant.sh data "${{ matrix.variant }}" "${{ inputs.passes1 }}" "${{ inputs.passes2 }}"
       - name: 结果推回私有仓库
         if: always()

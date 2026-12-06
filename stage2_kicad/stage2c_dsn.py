@@ -51,7 +51,10 @@ for split in matrix.get('split_classes', []):
     kept = [t for t in tokens if t.strip('"') not in split['nets']]
     if not moved or not kept: split_note = f"not done: nets {split['nets']} not found in class {split['parent']}"; continue
     body = block[head_end:]
-    text = text[:block_start] + f"(class {split['parent']} " + ' '.join(kept) + '\n      ' + body + f"\n    (class {split['name']} " + ' '.join(moved) + '\n      ' + body + text[block_end + 1:]
+    moved_body = body
+    if split.get('track_width_mm'):   # own track width for the moved nets (R97 / R98: a 0.25 mm branch leaves the 1206 pad through the door a 0.6 mm one cannot use)
+        moved_body = re.sub(r'\(width \d+\)', f"(width {int(round(split['track_width_mm'] * 1000))})", body, count=1)
+    text = text[:block_start] + f"(class {split['parent']} " + ' '.join(kept) + '\n      ' + body + f"\n    (class {split['name']} " + ' '.join(moved) + '\n      ' + moved_body + text[block_end + 1:]
     for a, b, value in matrix['pairs']:
         if split['parent'] not in (a, b): continue
         other = b if a == split['parent'] else a

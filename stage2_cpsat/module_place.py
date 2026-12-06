@@ -352,6 +352,7 @@ hint = hint_data.get('parts', {})
 SOLVE_FIRST = FLOORPLAN.get('solve_first', {})
 if os.environ.get('PRELOAD_PLACED'):   # quick single-zone experiments with the real neighbours (pipeline/zone_experiment.sh): the parts of an earlier result stay where they were
     solving = {r for group_ in GROUPS for r in comps if zone_of[r] in group_}
+    if ONLY_PARTS is not None: solving &= ONLY_PARTS   # local re-place (floorplan only_parts): the other parts of the zone stay where they were
     loaded = 0
     for r, v in json.load(open(os.environ['PRELOAD_PLACED']))['parts'].items():
         if r not in comps or r in solving or v.get('block'): continue   # members of a heatsink block are inside the block's own entry
