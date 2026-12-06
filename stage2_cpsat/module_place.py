@@ -110,9 +110,12 @@ KEEPOUT_PENALTY = int(os.environ.get('KEEPOUT_PENALTY', 0))
 # the neighbours placed later; the clearance to every part already placed or fixed is kept either way. 12-05: with 17 fixed terminals Z1 of the 8:4 and
 # 10:2 variants had no place left for four 1206 bleeder resistors until this reserve was dropped (diagnose_infeasible: needs holes + clearance + inset).
 INSET_OFF_ZONES = set(filter(None, os.environ.get('INSET_OFF_ZONES', '').split(',')))
+RESCUE_FIRST_ZONES = set(FLOORPLAN.get('rescue_first_zones', []))
+INSET_OFF_ZONES |= set(FLOORPLAN.get('inset_off_zones', []))   # floorplan key: zones that never get the inset (12-05: Z5 is too full for it in every variant)
 RESCUE_SECONDS = float(os.environ.get('RESCUE_SECONDS', 90))   # a zone without a first solution after the time limit: second try without the objective (0 = off)
 soft_violations = []   # (ref, layer, 0/1 variable) of the group being built
 corridor_overlaps = []   # [ref, layer, zone] of the parts that gave up a soft corridor (written to the result)
+failed_status = {}   # zone -> CP-SAT status of a zone without a solution (INFEASIBLE = proven, UNKNOWN = no solution found in the time limit)
 FORCE_TOP_PREFIX = ('LED', 'TP', 'SW', 'KEY', 'BUZ')            # must be visible / reachable
 HOT = {'U6', 'U2', 'Q4', 'D7', 'R89', 'R53', 'HS4', 'HS2', 'BLOCK_HS1', 'BLOCK_HS3'}
 GLOBAL = {'PGND', 'SGND', '+5V', '+15V', '+24V', 'MCU_+15V', 'PE'}
@@ -802,7 +805,12 @@ while QUEUE:
     feasibility_only = bool(os.environ.get('FEASIBILITY_ONLY')) and group != [BZ] and item['kind'] != 'first'
     if not feasibility_only: m.minimize(sum(terms))
     elif soft_violations: m.minimize(KEEPOUT_PENALTY * sum(v for _, _, v in soft_violations))   # feasibility run: fewest given-up corridors
-    solver = cp_model.CpSolver(); solver.parameters.max_time_in_seconds = SECONDS * max(1.0, len(refs) / 30); solver.parameters.num_workers = os.cpu_count() or 8
+    main_seconds = SECONDS * max(1.0, len(refs) / 30)
+    # the retry of a zone that already failed once: no long attempt with the full objective first (it did not find a solution the first time),
+    # the objective-free solve gets the time, then the solution is improved from there
+    hard_zone = any(g.split('#')[0] in RESCUE_FIRST_ZONES for g in group)   # floorplan key rescue_first_zones: zones known to have no solution in a plain long solve
+    rescue_first = (bool(item.get('retried')) or hard_zone) and RESCUE_SECONDS > 0 and not feasibility_only
+    solver = cp_model.CpSolver(); solver.parameters.max_time_in_seconds = 10.0 if rescue_first else main_seconds; solver.parameters.num_workers = os.cpu_count() or 8
     if os.environ.get('HINT_FIX'): solver.parameters.fix_variables_to_their_hinted_value = True   # test: is the hint feasible in this model?
     if os.environ.get('LADDER_CORE'): solver.parameters.num_workers = 1
     status = solver.solve(m)
@@ -810,7 +818,7 @@ while QUEUE:
         # no first solution within the limit (12-05: Z5 of 10:3 and 8:3, 44 parts, UNKNOWN after 176 s although the zone alone is feasible in seconds
         # without the objective): find any legal placement without the objective, then improve it from there. Nothing is relaxed.
         try:
-            first = cp_model.CpSolver(); first.parameters.max_time_in_seconds = RESCUE_SECONDS; first.parameters.num_workers = os.cpu_count() or 8
+            first = cp_model.CpSolver(); first.parameters.max_time_in_seconds = RESCUE_SECONDS * (2 if rescue_first else 1); first.parameters.num_workers = os.cpu_count() or 8
             m.clear_objective()
             if soft_violations: m.minimize(KEEPOUT_PENALTY * sum(v for _, _, v in soft_violations))
             first_status = first.solve(m)
@@ -822,7 +830,7 @@ while QUEUE:
                     m.add_hint(V[r]['x'], first.value(V[r]['x'])); m.add_hint(V[r]['y'], first.value(V[r]['y']))
                     for flag, g in V[r]['inzone']: m.add_hint(flag, first.value(flag))
                 m.clear_objective(); m.minimize(sum(terms))
-                second = cp_model.CpSolver(); second.parameters.max_time_in_seconds = solver.parameters.max_time_in_seconds
+                second = cp_model.CpSolver(); second.parameters.max_time_in_seconds = main_seconds
                 second.parameters.num_workers = os.cpu_count() or 8
                 second_status = second.solve(m)
                 print(f'    improved from it: {second.status_name(second_status)} {second.wall_time:.0f}s', flush=True)
@@ -858,7 +866,7 @@ while QUEUE:
             INSET_OFF_ZONES.update(retry_zones); item['retried'] = True; QUEUE.insert(0, item)
             print(f'    no solution in {solver.wall_time:.0f} s: trying {", ".join(sorted(retry_zones))} once more without the zone-edge inset', flush=True)
             continue
-        for g in group: result[g] = None
+        for g in group: result[g] = None; failed_status[g] = solver.status_name(status)
         if os.environ.get('STOP_ON_FAIL'): break   # the plan is lost already: do not spend the other zones' solve time
         continue
     if use_hint: overshoot = hint_rows
@@ -879,7 +887,7 @@ while QUEUE:
                          zone=placed_zone, home_zone=zone_of[r])
         register_placed(r, p, x, y)
 json.dump({'zones_mm': {z: [v / Q for v in r] for z, r in ZR.items()}, 'parts': expand_blocks({k: v for k, v in result.items() if k in comps}),
-           'failed_zones': [z for z, v in result.items() if v is None],
+           'failed_zones': [z for z, v in result.items() if v is None], 'failed_status': failed_status,
            'corridor_overlaps': corridor_overlaps,
            'pairs': [dict(a=a, b=b, max_mm=mx, distance_mm=d) for a, b, mx, d in pair_report]}, open(OUT_PATH, 'w'), indent=1)
 print('wrote', OUT_PATH, 'failed', [z for z, v in result.items() if v is None])

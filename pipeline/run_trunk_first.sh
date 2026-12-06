@@ -68,7 +68,15 @@ export KEEPOUT_PENALTY=${KEEPOUT_PENALTY:-30000}
 # the barrier parts go first, with their real objective (T3 stands across the lower edge of Z5 and takes about a quarter of it: the run-9 pre-check
 # without T3 said "room" for Z5 and the full placement then found no solution there)
 PRECHECK_ZONES=Barrier_Straddle,$CHECK_ZONES
-failed_zones_of() { $PY -c "import json,sys; print(','.join(z for z in json.load(open(sys.argv[1])).get('failed_zones', []) if '#' not in z))" "$1" 2>/dev/null; }
+# failed zones of a module_place result; "infeasible" as the second argument: only those PROVEN infeasible (a zone that is only "unknown" after the
+# pre-check seconds is not a reason to give up: the full placement has more time, the rescue solve and the retry without the zone-edge inset)
+failed_zones_of() {
+    $PY - "$1" "${2:-all}" 2>/dev/null <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1])); status = d.get('failed_status', {})
+print(','.join(z for z in d.get('failed_zones', []) if '#' not in z and (sys.argv[2] != 'infeasible' or status.get(z, 'INFEASIBLE') == 'INFEASIBLE')))
+PYEOF
+}
 SEQUENTIAL=1 FEASIBILITY_ONLY=1 KEEPOUT_PENALTY=0 ONLY_ZONES=$PRECHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck_hard.json" "${PRECHECK_SECONDS:-45}" > "$out/precheck_hard.log" 2>&1
 hard_failed=$(failed_zones_of "$out/precheck_hard.json"); [ -f "$out/precheck_hard.json" ] || hard_failed=$CHECK_ZONES
 if [ -n "$hard_failed" ]; then note "pre-check with hard pour corridors: no solution for $hard_failed"; else note "pre-check with hard pour corridors: every zone has room"; fi
@@ -83,10 +91,14 @@ if [ -n "$failed" ]; then
     export INSET_OFF_ZONES=$failed
     SEQUENTIAL=1 FEASIBILITY_ONLY=1 ONLY_ZONES=$PRECHECK_ZONES $PY module_place.py "$out/plan23_floorplan.json" "$out/precheck_inset.json" "${PRECHECK_SECONDS:-45}" > "$out/precheck_inset.log" 2>&1
     failed_again=$(failed_zones_of "$out/precheck_inset.json"); [ -f "$out/precheck_inset.json" ] || failed_again=$failed
-    if [ -n "$failed_again" ]; then
-        note "pre-check with the zone-edge inset off for $failed: still no solution for $failed_again"; exit 0
+    proven=$(failed_zones_of "$out/precheck_inset.json" infeasible); [ -f "$out/precheck_inset.json" ] || proven=$failed
+    if [ -n "$proven" ]; then
+        note "pre-check with the zone-edge inset off for $failed: still no solution for $proven (proven infeasible)"; exit 0
+    elif [ -n "$failed_again" ]; then
+        note "pre-check with the zone-edge inset off for $failed: no solution found for $failed_again within the pre-check seconds (not proven infeasible), full placement goes on"
+    else
+        note "pre-check passed with the zone-edge inset off for $failed"
     fi
-    note "pre-check passed with the zone-edge inset off for $failed"
 else
     note "pre-check passed (soft pour corridors)"
 fi

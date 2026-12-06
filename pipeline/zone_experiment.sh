@@ -17,8 +17,9 @@ for f in plan23_floorplan.json; do [ -f "$src/$f" ] || { echo "missing $src/$f";
 cp "$src/plan23_floorplan.json" "$out/floorplan.json"; cp "$src/trunk_first/hv_place_final.json" "$out/trunk_first/"
 export KEEPOUT_PENALTY=${KEEPOUT_PENALTY:-30000}
 export AUTO_RETRY=${AUTO_RETRY:-0}   # an experiment is one attempt; the automatic retry has its own switch (retry)
+export RESCUE_SECONDS=${RESCUE_SECONDS:-90}
 # the experiment name is a list of switches joined by "+", e.g. preload+first_T2+inset_off
-only_zones=Barrier_Straddle,$zone; extra_patch='{}'
+only_zones=Barrier_Straddle,$zone; extra_patch='{}'; feasibility=1
 IFS='+' read -ra switches <<< "$exp"
 for switch in "${switches[@]}"; do
     case "$switch" in
@@ -39,12 +40,16 @@ for switch in "${switches[@]}"; do
             extra_patch=$($PY -c "import json,sys; d=json.loads(sys.argv[1]); d.setdefault('solve_first', {}).setdefault(sys.argv[2], []).append(sys.argv[3]); print(json.dumps(d))" "$extra_patch" "$zone" "${switch#first_}") ;;
         borrow)                                                       # the zone may also use free space of the touching high-voltage zones Z3 / Z4
             extra_patch=$($PY -c "import json,sys; d=json.loads(sys.argv[1]); d['borrow']={sys.argv[2]: ['Z3_Rectifier_Bus','Z4_IPM_Motor']}; print(json.dumps(d))" "$extra_patch" "$zone") ;;
+        real) feasibility=0 ;;                                        # the real objective and the rescue / retry logic of the full placement, not only the first solution
+        plan_keys)                                                    # the zone settings of the CURRENT base floorplan in the data repo (inset_off_zones, rescue_first_zones, solve_first, borrow)
+            extra_patch=$($PY -c "import json,sys; d=json.loads(sys.argv[1]); b=json.load(open(sys.argv[2])); d.update({k: b[k] for k in ('inset_off_zones','rescue_first_zones','solve_first','borrow') if k in b}); print(json.dumps(d))" "$extra_patch" "$data/stage2_cpsat/plan22_floorplan.json") ;;
         retry) export AUTO_RETRY=1 ;;                                 # with the automatic second try (no zone-edge inset), as in the real run
         *) echo "unknown switch $switch"; exit 1 ;;
     esac
 done
 cd "$data/stage2_cpsat"
-SEQUENTIAL=1 FEASIBILITY_ONLY=1 ONLY_ZONES=$only_zones FLOORPLAN_PATCH=$extra_patch $PY module_place.py "$out/floorplan.json" "$out/result.json" "$seconds" > "$out/log.txt" 2>&1
+[ "$feasibility" = 1 ] && export FEASIBILITY_ONLY=1
+SEQUENTIAL=1 ONLY_ZONES=$only_zones FLOORPLAN_PATCH=$extra_patch $PY module_place.py "$out/floorplan.json" "$out/result.json" "$seconds" > "$out/log.txt" 2>&1
 {
     echo "experiment $exp on $zone, variant $tag, $seconds s per 30 parts"
     grep -E "^preloaded|preload:" "$out/log.txt" | head -3
