@@ -75,6 +75,15 @@ for other in CLASSES:
     if other not in ('IsolatedSecondary', 'ProtectiveEarth', 'IsolationBridge'):
         pair('IsolatedSecondary', other, 6.0)       # Clearance_Reinforced_Isolation
 
+# Bus divider midpoint (12-06, route runs B / A2 / B2 on 10:3 / 8:3 / 10:2). R97 / R98 are 1206 parts whose two pads are VBUS1 and $2N4299, both in the
+# DirectCurrentBus class (rule 2.5 mm between potentials), but their pads are only 1.75 mm apart: the router saw each pad inside the clearance zone of the other
+# and left a door of 0.16 mm (pad 2.96 mm - 2.5 mm - 0.3 mm half track) to get out. 0 of 16 pads of R97 / R98 on four boards had a track, a via or a pour, while
+# R103 / R104 (same footprint, $2N4299 / PGND, rule 2.0 mm, door 0.66 mm) had one on 15 of 16. $2N4299 is the midpoint of the bus divider: about half the bus
+# voltage (155 - 170 V DC) against VBUS1, for which 2.0 mm is enough (IEC 60664-1, 200 V, pollution degree 2: 2.0 mm). So $2N4299 gets 2.0 mm against the
+# other DirectCurrentBus nets, in the KiCad rules as a net rule and in the DSN as its own class (stage2c_dsn.py reads "split_classes" from the matrix file);
+# against every other class it keeps the DirectCurrentBus values.
+SPLIT_CLASSES = [{'name': 'BusMidpoint', 'parent': 'DirectCurrentBus', 'nets': ['$2N4299'], 'to_parent_mm': 2.0}]
+
 # ---- .kicad_pro
 project_path = board_path.with_suffix('.kicad_pro')
 template = json.loads((here / 'stage2b_project_template.kicad_pro').read_text(encoding='utf-8-sig'))
@@ -99,6 +108,11 @@ for (a, b), value in sorted(matrix.items()):
         condition += " && A.Net != B.Net"
     condition = f"A.NetName != '' && B.NetName != '' && ({condition})"  # pads with no net (e.g. T3 pins 9, 10) are exempt
     lines.append(f'(rule "clearance {a} - {b}"\n  (constraint clearance (min {value}mm))\n  (condition "{condition}"))')
+for split in SPLIT_CLASSES:
+    for net in split['nets']:
+        lines.append(f'(rule "{split["name"]} {net} - {split["parent"]}"\n  (constraint clearance (min {split["to_parent_mm"]}mm))\n'
+                     f'  (condition "A.NetName != \'\' && B.NetName != \'\' && ((A.NetName == \'{net}\' && B.NetClass == \'{split["parent"]}\') || '
+                     f'(B.NetName == \'{net}\' && A.NetClass == \'{split["parent"]}\'))"))')
 # a part's own pad pitch is fixed by its maker (BD1 bridge 2.08 mm, U6 triac 2.74 mm between mains pads): exempt pad-to-pad
 # inside the same footprint (later rules win in KiCad); copper between those pads still follows the matrix
 # 12-05: the bus-capacitor balancing resistors R97 / R98 / R103 / R104 (1206, across about half the bus) and the doubler
@@ -115,5 +129,5 @@ board_path.with_suffix('.kicad_dru').write_text('\n'.join(lines) + '\n', encodin
 
 # ---- matrix for the DSN patch
 board_path.with_suffix('.clearance_matrix.json').write_text(json.dumps(
-    {'base_clearance_mm': BASE_CLEARANCE, 'pairs': [[a, b, v] for (a, b), v in sorted(matrix.items())]}, indent=1), encoding='utf-8')
+    {'base_clearance_mm': BASE_CLEARANCE, 'pairs': [[a, b, v] for (a, b), v in sorted(matrix.items())], 'split_classes': SPLIT_CLASSES}, indent=1), encoding='utf-8')
 print('classes', {name: len(nets) for name, nets in members.items()}, 'matrix pairs', len(matrix))

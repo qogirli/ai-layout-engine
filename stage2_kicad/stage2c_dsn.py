@@ -7,6 +7,15 @@ import sys, os, json, re, math
 from pathlib import Path
 import pcbnew
 
+def matching_paren(s, start):
+    depth = 0
+    for index in range(start, len(s)):
+        if s[index] == '(': depth += 1
+        elif s[index] == ')':
+            depth -= 1
+            if depth == 0: return index
+    raise ValueError('unbalanced parentheses')
+
 board_path, dsn_path = Path(sys.argv[1]), Path(sys.argv[2])
 board = pcbnew.LoadBoard(str(board_path))
 for net_name, expected in {'AC_L': 'Mains', 'PE': 'ProtectiveEarth', 'VBUS1': 'DirectCurrentBus', 'PGND': 'PGND',
@@ -26,6 +35,31 @@ def dsn_name(kicad_name):
     return 'kicad_default' if kicad_name == 'Default' else kicad_name
 matrix = json.loads(board_path.with_suffix('.clearance_matrix.json').read_text(encoding='utf-8'))
 rules, skipped = [], []
+# Split classes (12-06, see SPLIT_CLASSES in stage2c_rules.py): nets of a class that get their own class in the DSN, with the clearance rows of the parent
+# class except against the parent itself (R97 / R98: VBUS1 against $2N4299 1.75 mm apart on the pads, 2.5 mm rule -> 2.0 mm). KiCad keeps one class for them
+# and gets the same value as a net rule in the .kicad_dru.
+split_pairs, split_note, split_names = [], 'none', []
+for split in matrix.get('split_classes', []):
+    parent_match = re.search(r'\n    \(class ' + re.escape(split['parent']) + r'\s', text)
+    if not parent_match: split_note = f"not done: class {split['parent']} not in the DSN"; continue
+    block_start = text.index('(class', parent_match.start())
+    block_end = matching_paren(text, block_start)
+    block = text[block_start:block_end + 1]
+    head_end = block.index('(', 1)   # first nested "(" = (circuit ...) / (rule ...)
+    tokens = re.findall(r'"[^"]*"|[^\s()]+', block[1:head_end])[2:]   # skip "class" and the class name
+    moved = [t for t in tokens if t.strip('"') in split['nets']]
+    kept = [t for t in tokens if t.strip('"') not in split['nets']]
+    if not moved or not kept: split_note = f"not done: nets {split['nets']} not found in class {split['parent']}"; continue
+    body = block[head_end:]
+    text = text[:block_start] + f"(class {split['parent']} " + ' '.join(kept) + '\n      ' + body + f"\n    (class {split['name']} " + ' '.join(moved) + '\n      ' + body + text[block_end + 1:]
+    for a, b, value in matrix['pairs']:
+        if split['parent'] not in (a, b): continue
+        other = b if a == split['parent'] else a
+        split_pairs.append([split['parent'] if other == split['parent'] else other, split['name'], split['to_parent_mm'] if other == split['parent'] else value])
+    split_names.append((split['name'], split['parent']))
+    split_note = f"{len(moved)} net(s) in class {split['name']}, {split['to_parent_mm']} mm to {split['parent']}"
+matrix['pairs'] = list(matrix['pairs']) + split_pairs
+dsn_classes |= {name for name, parent in split_names}
 # In the DSN, pins with no net (T3 pins 9, 10 on the secondary side) fall into kicad_default, so a
 # Default - IsolatedSecondary rule would fence T3's own secondary pins off; KiCad DRC still checks it.
 DSN_SKIP = {('Default', 'IsolatedSecondary')}
@@ -66,14 +100,7 @@ layer_names = re.findall(r'\(layer\s+("[^"]+"|[^\s()]+)\s*\(type\s', text[:text.
 if len(layer_names) < 2: raise ValueError('cannot read the layer names of the DSN')
 OUTER_LAYERS = f'{layer_names[0]} {layer_names[-1]}'   # first and last copper layer of the stack
 OUTER_ONLY = [c for c in os.environ.get('OUTER_ONLY_CLASSES', 'Mains,ProtectiveEarth,DirectCurrentBus').split(',') if c]
-def matching_paren(s, start):
-    depth = 0
-    for index in range(start, len(s)):
-        if s[index] == '(': depth += 1
-        elif s[index] == ')':
-            depth -= 1
-            if depth == 0: return index
-    raise ValueError('unbalanced parentheses')
+OUTER_ONLY += [name for name, parent in split_names if parent in OUTER_ONLY]
 restricted = []
 for name in OUTER_ONLY:
     match = re.search(r'\(class\s+"?' + re.escape(name) + r'"?[\s\n]', text)
@@ -165,4 +192,4 @@ if inset_mm >= 0:
     except Exception as error:   # no shapely, odd zone: the DSN keeps the planes only
         keepout_note = f'not done: {error}'
 dsn_path.write_text(text, encoding='utf-8')
-print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', OUTER_LAYERS, restricted, '| isolation rule pseudo nets:', iso_nc_pins, '| router outline shrink:', edge_note, '| pour keepouts:', keepout_note)
+print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', OUTER_LAYERS, restricted, '| isolation rule pseudo nets:', iso_nc_pins, '| router outline shrink:', edge_note, '| split classes:', split_note, '| pour keepouts:', keepout_note)

@@ -93,5 +93,14 @@ $PY "$pipeline_dir/pour_crossings.py" "stage2_kicad/${tname}_routed.kicad_pcb" "
 note "$(head -1 "$out/pour_crossings.txt" 2>/dev/null)"
 $KICAD_PYTHON stage3_pi/fill_zones.py "stage2_kicad/${tname}_routed.kicad_pcb" "$out/${tname}_routed_filled.kicad_pcb" > "$out/fill.log" 2>&1
 $PY stage3_pi/dc_pi_sim.py "$out/${tname}_routed_filled.kicad_pcb" "$out/pi" > "$out/pi.log" 2>&1
-rm -f "$out/${tname}_routed_filled.kicad_pcb"
 note "power-integrity simulation done"
+# The python filler above has no custom rule engine: it keeps only the 0.2 mm class clearance, while the KiCad GUI and kicad-cli fill follow the .kicad_dru matrix
+# (3 mm around mains copper) and cut a bay around every foreign track, via and pad that close. Same simulation on that rule-aware fill (pi_dru/), and a per-pour
+# comparison of the two fills (fill_compare.txt; its first line holds counts only).
+cp "stage2_kicad/${tname}_routed.kicad_pcb" "stage2_kicad/${tname}_drufill.kicad_pcb"; copy_sidecars "${tname}_routed" "${tname}_drufill"
+kicad-cli pcb drc --severity-all --refill-zones --save-board --format json -o "logs/drc_${tname}_drufill.json" "stage2_kicad/${tname}_drufill.kicad_pcb" > "$out/drufill.log" 2>&1
+$PY "$pipeline_dir/fill_compare.py" "$out/${tname}_routed_filled.kicad_pcb" "stage2_kicad/${tname}_drufill.kicad_pcb" "$out/fill_compare.txt" > /dev/null 2>&1
+note "$(head -1 "$out/fill_compare.txt" 2>/dev/null)"
+$PY stage3_pi/dc_pi_sim.py "stage2_kicad/${tname}_drufill.kicad_pcb" "$out/pi_dru" > "$out/pi_dru.log" 2>&1
+rm -f "$out/${tname}_routed_filled.kicad_pcb"
+note "power-integrity simulation on the rule-aware fill done"
