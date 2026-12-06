@@ -224,8 +224,22 @@ for vi in find(root, 'via'):
     items.append(Item('via', child_text(vi, 'net'), list(COPPER), Point(float(at[1]), float(at[2])).buffer(size / 2, 16), through=True, uuid_text=child_text(vi, 'uuid'),
                       locked=bool(find(vi, 'locked')), ends=((float(at[1]), float(at[2])),), size=size))
 zone_outlines = []   # (net, name, layer, outline polygon, clearance of the zone, minimum width of the zone) of the pours on the signal layers
+# keepout rule areas (of the board, and inside footprints: the areas around the heatsink holes of the power module) that forbid tracks or vias: fixed
+# obstacles without a net on their layers. 12-06: the router did not know them and laid a via cluster and two signal tracks into such an area ("items not
+# allowed" in DRC); the autorouter gets them through the DSN.
+def keepout_items(zone, owner):
+    rules = find(zone, 'keepout')
+    if not rules or not any(isinstance(c, list) and len(c) > 1 and c[0] in ('tracks', 'vias') and c[1] == 'not_allowed' for c in rules[0]): return
+    names = find(zone, 'layers')[0][1:] if find(zone, 'layers') else [child_text(zone, 'layer')]
+    on = list(COPPER) if any(n in ('*.Cu', 'F&B.Cu') for n in names) else [n for n in names if n in COPPER]
+    for polygon in find(zone, 'polygon'):
+        shape = Polygon([(float(q[1]), float(q[2])) for q in find(find(polygon, 'pts')[0], 'xy')])
+        if not shape.is_valid: shape = shape.buffer(0)
+        if on and not shape.is_empty: items.append(Item('keepout', '', list(on), shape, owner))
+for fp in find(root, 'footprint'):
+    for zone in find(fp, 'zone'): keepout_items(zone, 'keepout')
 for zone in find(root, 'zone'):
-    if find(zone, 'keepout'): continue
+    if find(zone, 'keepout'): keepout_items(zone, 'keepout'); continue
     net = child_text(zone, 'net'); zone_name = child_text(zone, 'name')
     zone_clearance = float(child_text(find(zone, 'connect_pads')[0], 'clearance', '0') or 0) if find(zone, 'connect_pads') else 0.0   # the filler keeps the larger of this and the rule
     zone_min_width = float(child_text(zone, 'min_thickness', '0.25') or 0.25)
@@ -857,7 +871,7 @@ for net, zone_name, layer, shape, zone_clearance, zone_min_width in zone_outline
 # ---- repairs: tracks / vias that are too close to foreign copper are taken out and their net is joined again (undone when the net does not get its
 # connections back): (a) the clearance errors of the DRC file, (b) protective-earth copper closer to the primary side than its safety distance (the
 # autorouter only knew the matrix of the stage-1 rule set, which has no row for earth against the low-voltage and the Default class)
-REPAIR_TYPES = {'clearance', 'shorting_items', 'tracks_crossing', 'hole_clearance'}
+REPAIR_TYPES = {'clearance', 'shorting_items', 'tracks_crossing', 'hole_clearance', 'items_not_allowed'}
 violating = collections.defaultdict(set); dangling = set(); transaction += 1
 if drc_path and os.path.exists(drc_path):
     by_uuid = {it.uuid: index for index, it in enumerate(items) if it.uuid}
@@ -957,6 +971,22 @@ for net in sorted(touched):
             mark = len(journal); remove_item(i)
             if anchored_parts(net) == reference: changed = True; statistics['stubs removed'] += 1; continue
             undo_to(mark); settled.add(i)
+            if it.kind == 'via' and it.uuid in loose_uuids:
+                # the checker calls the via loose (it sits on one layer only), yet it holds track ends of that layer together: short pieces from those ends
+                # to its centre take its place
+                centre = it.ends[0]; pieces = []
+                for o in others:
+                    other = items[o]
+                    if other.kind != 'track': continue
+                    end = min(other.ends, key=lambda e: math.dist(e, centre))
+                    if 0.005 < math.dist(end, centre) and it.geom.buffer(0.01).contains(Point(end)): pieces.append((other.layers[0], end, other.width))
+                if pieces:
+                    remove_item(i)
+                    for layer, end, width in pieces:
+                        settled.add(add_item(Item('track', net, [layer], LineString([end, centre]).buffer(width / 2, 8), ends=((round(end[0], 4), round(end[1], 4)), (round(centre[0], 4), round(centre[1], 4))), width=width)))
+                    if anchored_parts(net) == reference: changed = True; statistics['loose vias replaced by track'] += 1
+                    else: undo_to(mark)
+                continue
             if it.kind != 'track' or all(held): continue   # a via that ties two tracks of one layer together stays; so does a track with nothing free to cut
             # the track is needed, but one end is free: something hangs on its body (a branch that ends on it). Cut it back to the outermost thing that hangs on it
             axis = LineString(it.ends); length = axis.length; marks = []
@@ -1069,13 +1099,16 @@ def tidy_net(net, careful):
 if TIDY:
     rebuild_tree()
     free_nets = sorted({it.net for it in items if it.alive and it.kind == 'track' and not it.locked and it.net and (not only_nets or it.net in only_nets)})
-    for net in free_nets:
-        mark = len(journal); reference = anchored_parts(net); counted = tidy_net(net, False)
-        if counted and anchored_parts(net) != reference:
-            undo_to(mark); counted = tidy_net(net, True); statistics['tidy: nets done change by change'] += 1
-            if anchored_parts(net) != reference: undo_to(mark); counted = {}; statistics['tidy: nets left as they were'] += 1
-        statistics.update(counted)
-        if counted: rebuild_tree()
+    for tidy_round in range(3):   # again over all nets: a corner whose diagonal came too close to the corner of a neighbour fits once the neighbour is chamfered
+        chamfered_before = statistics['corners chamfered']
+        for net in free_nets:
+            mark = len(journal); reference = anchored_parts(net); counted = tidy_net(net, False)
+            if counted and anchored_parts(net) != reference:
+                undo_to(mark); counted = tidy_net(net, True); statistics['tidy: nets done change by change'] += 1
+                if anchored_parts(net) != reference: undo_to(mark); counted = {}; statistics['tidy: nets left as they were'] += 1
+            statistics.update(counted)
+            if counted: rebuild_tree()
+        if statistics['corners chamfered'] == chamfered_before: break
     print('rescue: tidy: doubled segments removed %d, corners chamfered %d, pad exits narrowed %d; nets done change by change %d, left as they were %d'
           % (statistics['doubled segments removed'], statistics['corners chamfered'], statistics['pad exits narrowed'], statistics['tidy: nets done change by change'], statistics['tidy: nets left as they were']))
 open_after = sum(len(components(net)) - 1 for net, count in order)
