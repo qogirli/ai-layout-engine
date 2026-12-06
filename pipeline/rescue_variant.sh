@@ -71,6 +71,21 @@ for round in $(seq 1 "$rounds"); do
     [ "$after" = 0 ] && [ "$(fixable_count "$next")" = 0 ] && break
     grep -Eq 'joints needed [0-9]+, made 0 .*repairs kept 0 .*pours cleared 0 .*loose pieces removed or cut back 0;' "$out/rescue_round$round.log" && break   # nothing changed: another round finds the same
 done
+# the high-current pours are widened where they are narrower than planned and the board beside them is free (GROW_POURS: the factor on the planned width);
+# kept only when the refill leaves everything connected and without an error the completion step would have to repair
+if [ -n "${GROW_POURS:-}" ]; then
+    grown=${name}_grown
+    $PY "$pipeline_dir/grow_pours.py" "stage2_kicad/$current.kicad_pcb" "stage2_kicad/$grown.kicad_pcb" --trunks rules/power_trunks.json --factor "$GROW_POURS" \
+        --report "$out/grow_pours.json" --verify > "$out/grow_pours.log" 2>&1
+    if [ -f "stage2_kicad/$grown.kicad_pcb" ] && ! grep -q 'verify FAILED' "$out/grow_pours.log"; then
+        sidecars "$current" "$grown"; refill "$grown"
+        echo "== after the pours were widened" >> "$out/drc_summary.txt"; drc_summary "logs/drc_$grown.json" | tee -a "$out/drc_summary.txt"
+        note "$(grep '^grow pours:' "$out/grow_pours.log" | tail -1); DRC open connections $(open_count "$grown"), errors to repair $(fixable_count "$grown")"
+        if [ "$(open_count "$grown")" = 0 ] && [ "$(fixable_count "$grown")" = 0 ]; then current=$grown; else note "widened pours not kept"; fi
+    else
+        note "pour widening wrote no board (see grow_pours.log)"
+    fi
+fi
 cp "stage2_kicad/$current.kicad_pcb" "$out/${name}_rescued.kicad_pcb"; cp "logs/drc_$current.json" "$out/drc_${name}_rescued.json"
 for s in kicad_pro kicad_dru clearance_matrix.json; do cp "stage2_kicad/$current.$s" "$out/${name}_rescued.$s"; done
 
