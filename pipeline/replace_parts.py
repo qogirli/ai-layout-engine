@@ -17,7 +17,7 @@ person at the layout tool picks the part up and puts it down where its pads look
   - the part stays where it is when no legal place is cheaper than its present one.
 The completion router then joins the pads; what it cannot join shows up in the corridor report again.
 
-PLAN.json: {"drop_doubling_tracks_of": [net, ...], "parts": [{"ref": "R1", "radius": 12, "rotations": [0, 90, 180, 270], "around": "net" | "R2.1" | [x, y], "shift": [dx, dy], "rotate": deg}]}
+PLAN.json: {"relay_nets": [net, ...], "drop_doubling_tracks_of": [net, ...], "parts": [{"ref": "R1", "radius": 12, "rotations": [0, 90, 180, 270], "around": "net" | "R2.1" | [x, y], "shift": [dx, dy], "rotate": deg}]}
   "shift" / "rotate": this move and no search. "force": the best legal place of the search is taken even when the cost says the part could stay. "around": the centre of the search ("net": the copper of the part's net with the fewest pads that is nearest)."""
 import sys, os, re, json, math, collections
 
@@ -164,6 +164,13 @@ order = [entry['ref'] for entry in plan.get('parts', [])]; dead, moves, report =
 # "drop_doubling_tracks_of": [net, ...]: a track of such a net that only doubles its pour (the net keeps every connection without it) is taken out. The pour is
 # the planned path of the current; the extra track of the autorouter beside it can shut the way of a neighbour (12-06: a branch boxed in by such a track).
 doubling = 0
+# "relay_nets": [net, ...]: every free track / via of such a net is taken out; the completion router lays the net again, shortest joint first (a net the
+# autorouter led a long way round while the direct way was still taken by copper that has gone since)
+relaid = 0
+for net in plan.get('relay_nets', []):
+    for i, it in enumerate(items):
+        if it.alive and it.net == net and it.kind in ('track', 'via') and not it.locked: it.alive = False; dead.append(i); relaid += 1
+if relaid: env['rebuild_tree']()
 for net in plan.get('drop_doubling_tracks_of', []):
     def pieces(): return sorted(sorted(items[i].ref for i in component if items[i].kind == 'pad') for component in components(net))
     before = pieces()
@@ -261,5 +268,5 @@ if '--verify' in args and moves:   # read the written board again with the same 
     print('verify: largest area by which a written pad differs from its planned shape %.4f mm2' % worst)
     if worst > 0.02: print('verify FAILED'); sys.exit(1)
 if report_path: json.dump(report, open(report_path, 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
-print('replace parts: asked %d; moved %d; stay %d; tracks that only doubled a pour %d; tracks and vias taken out %d (of %d planned); footprints rewritten %d; largest move %.1f mm'
-      % (len(report), len(moves), len(report) - len(moves), doubling, taken, len(dead_ids), rewritten, max((r.get('moved_mm', 0.0) for r in report), default=0.0)))
+print('replace parts: asked %d; moved %d; stay %d; nets to lay again %d (%d tracks and vias); tracks that only doubled a pour %d; tracks and vias taken out %d (of %d planned); footprints rewritten %d; largest move %.1f mm'
+      % (len(report), len(moves), len(report) - len(moves), len(plan.get('relay_nets', [])), relaid, doubling, taken, len(dead_ids), rewritten, max((r.get('moved_mm', 0.0) for r in report), default=0.0)))

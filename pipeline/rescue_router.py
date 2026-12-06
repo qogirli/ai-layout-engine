@@ -1025,7 +1025,7 @@ for net in sorted(touched):
 #   pad exits    a track that is wider than the surface-mount pad it ends on is narrowed to the pad width inside the pad and for NECK_BEYOND mm outside it (a
 #                track wider than its pad pulls the solder mask off the pad and heats the two pads of a small part unevenly)
 # Per net: when the pads / pours of the net do not hang together exactly as before, the net is done again with a check after every single change.
-TIDY = (os.environ.get('RESCUE_TIDY') or '1') != '0'; CHAMFER = 0.4; NECK_BEYOND = 0.3
+TIDY = (os.environ.get('RESCUE_TIDY') or '1') != '0'; CHAMFER = 0.4; NECK_BEYOND = 0.3; STRAIGHTEN = (os.environ.get('RESCUE_STRAIGHTEN') or '1') != '0'
 def track_item(net, layer, p, q, width):
     p, q = (round(p[0], 4), round(p[1], 4)), (round(q[0], 4), round(q[1], 4))
     return Item('track', net, [layer], LineString([p, q]).buffer(width / 2, 8), ends=(p, q), width=width)
@@ -1057,6 +1057,58 @@ def tidy_net(net, careful):
     own_smd = [items[i] for i in net_items[net] if items[i].alive and items[i].kind == 'pad' and not items[i].through]
     pad_tree = STRtree([pad.geom for pad in own_smd]) if own_smd else None
     def in_small_pad(point, layer): return pad_tree is not None and any(layer in own_smd[j].layers and own_smd[j].geom.distance(point) < 0.01 for j in pad_tree.query(point.buffer(0.02)))
+    # staircases: the grid search leaves a way that is not a multiple of 45 degrees as a row of short steps. A run of three or more short segments (no pad, via
+    # or junction inside) becomes one straight piece plus one diagonal piece between the same two points, where that keeps every distance and comes no
+    # closer to the board edge; the first segment at a pad stays as it is (the exit of the pad)
+    def straighten():
+        ends_at = collections.defaultdict(list)
+        for index in net_items[net]:
+            it = items[index]
+            if it.alive and it.kind == 'track' and math.dist(*it.ends) >= 0.01:
+                for k in (0, 1): ends_at[(it.layers[0], round(it.ends[k][0], 3), round(it.ends[k][1], 3))].append((index, k))
+        def onward(index, k):   # the segment that goes on at end k (and its far end), or None where the chain ends: pad, via, junction, another width, locked
+            it = items[index]; group = ends_at[(it.layers[0], round(it.ends[k][0], 3), round(it.ends[k][1], 3))]
+            if len(group) != 2 or on_anchor(Point(it.ends[k])): return None
+            (ia, ka), (ib, kb) = group; nxt, nk = (ib, kb) if ia == index else (ia, ka)
+            if nxt == index or items[nxt].locked or abs(items[nxt].width - it.width) > 1e-6: return None
+            return nxt, 1 - nk
+        done = set()
+        for index in free_tracks():
+            it = items[index]
+            if index in done or not it.alive or math.dist(*it.ends) < 0.01: continue
+            starts = [k for k in (0, 1) if onward(index, k) is None]
+            if not starts: continue
+            chain = [index]; points = [it.ends[starts[0]], it.ends[1 - starts[0]]]; current, k = index, 1 - starts[0]
+            while True:
+                step = onward(current, k)
+                if step is None or step[0] in chain: break
+                current, k = step; chain.append(current); points.append(items[current].ends[k])
+            done.update(chain)
+            if len(chain) < 3: continue
+            layer, width = it.layers[0], it.width
+            low = 1 if on_anchor(Point(points[0])) else 0; high = len(chain) - (1 if on_anchor(Point(points[-1])) else 0); i = low
+            while i <= high - 3:
+                accepted = None
+                for span in (60, 40, 24, 12, 8, 6, 4, 3):
+                    j = min(high, i + span)
+                    if j - i < 3 or sum(math.dist(points[s], points[s + 1]) for s in range(i, j)) / (j - i) > 1.0: continue
+                    a, b = points[i], points[j]; dx, dy = b[0] - a[0], b[1] - a[1]; diagonal = min(abs(dx), abs(dy))
+                    sx, sy = math.copysign(1.0, dx), math.copysign(1.0, dy); rest = (dx - sx * diagonal, dy - sy * diagonal)
+                    if math.hypot(dx, dy) < 0.05: continue
+                    ways = [[a, b]] if diagonal < 0.02 or math.hypot(*rest) < 0.02 else [[a, (a[0] + rest[0], a[1] + rest[1]), b], [a, (a[0] + sx * diagonal, a[1] + sy * diagonal), b]]
+                    old_way = LineString(points[i:j + 1]); ways.sort(key=lambda way: max(old_way.distance(Point(p)) for p in way))   # the one nearer to the old way first
+                    for way in ways:
+                        if outline is not None and LineString(way).distance(outline.boundary) < min(EDGE_PREFERRED, old_way.distance(outline.boundary)) - 1e-6: continue
+                        fixed, soft = exact_conflicts(net, [('seg', layer, way[s], way[s + 1]) for s in range(len(way) - 1)], width + 0.04, 0.6, 0.0, True)
+                        if fixed or soft: continue
+                        mark = len(journal)
+                        for s in range(i, j): remove_item(chain[s])
+                        for s in range(len(way) - 1): add_item(track_item(net, layer, way[s], way[s + 1], width))
+                        if keep(mark, 'staircases straightened'): accepted = j; counted['staircase segments replaced'] += j - i
+                        break
+                    if accepted: break
+                i = accepted if accepted else i + 1
+    if STRAIGHTEN: straighten()
     for sweep in range(3):
         changed = False; ends_at = collections.defaultdict(list)
         for index in net_items[net]:
@@ -1119,8 +1171,8 @@ if TIDY:
             statistics.update(counted)
             if counted: rebuild_tree()
         if statistics['corners chamfered'] == chamfered_before: break
-    print('rescue: tidy: doubled segments removed %d, corners chamfered %d, pad exits narrowed %d; nets done change by change %d, left as they were %d'
-          % (statistics['doubled segments removed'], statistics['corners chamfered'], statistics['pad exits narrowed'], statistics['tidy: nets done change by change'], statistics['tidy: nets left as they were']))
+    print('rescue: tidy: staircases straightened %d (%d segments replaced), doubled segments removed %d, corners chamfered %d, pad exits narrowed %d; nets done change by change %d, left as they were %d'
+          % (statistics['staircases straightened'], statistics['staircase segments replaced'], statistics['doubled segments removed'], statistics['corners chamfered'], statistics['pad exits narrowed'], statistics['tidy: nets done change by change'], statistics['tidy: nets left as they were']))
 open_after = sum(len(components(net)) - 1 for net, count in order)
 
 # ---- write the board: ripped tracks / vias out, new ones in
