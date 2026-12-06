@@ -3,12 +3,12 @@ name: 分区对照实验（一个分区放不下时，几分钟内试各种办�
 on:
   workflow_dispatch:
     inputs:
-      variant:
-        description: 方案（目录名，如 10_3）；用它上一次跑出来的 plan23_floorplan.json
-        default: "10_3"
+      variants:
+        description: 方案列表（目录名，如 10_3），JSON 数组；用它们上一次跑出来的 plan23_floorplan.json / plan23_sequential.json
+        default: '["10_3","8_3","10_2"]'
       experiments:
-        description: 实验名列表，JSON 数组（见 pipeline/zone_experiment.sh）
-        default: '["base","long","inset_off","no_t2","no_t2_inset_off","no_corridors","holes_off","clearance_off"]'
+        description: 实验名列表，JSON 数组；名字里用 + 组合开关（见 pipeline/zone_experiment.sh）
+        default: '["preload+base","preload+first_T2","preload+inset_off"]'
       seconds:
         description: 每 30 件的求解秒数
         default: "120"
@@ -34,6 +34,7 @@ jobs:
       fail-fast: false
       max-parallel: 10
       matrix:
+        variant: ${{ fromJSON(inputs.variants) }}
         experiment: ${{ fromJSON(inputs.experiments) }}
     steps:
       - name: 拉引擎代码（本仓库）
@@ -53,10 +54,10 @@ jobs:
       - uses: ./engine/.github/actions/setup
 
       - name: 运行（求解输出只写进私有仓库的日志文件）
-        run: bash engine/pipeline/zone_experiment.sh data "${{ inputs.variant }}" "${{ matrix.experiment }}" "${{ inputs.seconds }}" "${{ inputs.zone }}" > /dev/null 2>&1 || true
+        run: bash engine/pipeline/zone_experiment.sh data "${{ matrix.variant }}" "${{ matrix.experiment }}" "${{ inputs.seconds }}" "${{ inputs.zone }}" > /dev/null 2>&1 || true
 
       - name: 结果推回私有仓库
         if: always()
         run: |
           zone="${{ inputs.zone }}"
-          bash engine/pipeline/publish_results.sh data "${{ inputs.data_ref }}" "分区实验 ${{ matrix.experiment }}（${{ inputs.variant }}，运行 ${{ github.run_id }}）" "results/diagnose/zone_experiments/${{ inputs.variant }}_${zone%%_*}_${{ matrix.experiment }}"
+          bash engine/pipeline/publish_results.sh data "${{ inputs.data_ref }}" "分区实验 ${{ matrix.experiment }}（${{ matrix.variant }}，运行 ${{ github.run_id }}）" "results/diagnose/zone_experiments/${{ matrix.variant }}_${zone%%_*}_${{ matrix.experiment }}"

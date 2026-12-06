@@ -16,7 +16,8 @@ rm -rf "$out"; mkdir -p "$out/trunk_first"
 for f in plan23_floorplan.json; do [ -f "$src/$f" ] || { echo "missing $src/$f"; exit 1; }; done
 cp "$src/plan23_floorplan.json" "$out/floorplan.json"; cp "$src/trunk_first/hv_place_final.json" "$out/trunk_first/"
 export KEEPOUT_PENALTY=${KEEPOUT_PENALTY:-30000}
-# the experiment name is a list of switches joined by "+", e.g. no_t2+inset_off+seq_fixed
+export AUTO_RETRY=${AUTO_RETRY:-0}   # an experiment is one attempt; the automatic retry has its own switch (retry)
+# the experiment name is a list of switches joined by "+", e.g. preload+first_T2+inset_off
 only_zones=Barrier_Straddle,$zone; extra_patch='{}'
 IFS='+' read -ra switches <<< "$exp"
 for switch in "${switches[@]}"; do
@@ -31,30 +32,22 @@ for switch in "${switches[@]}"; do
         clearance_off) export DEBUG_OFF=${DEBUG_OFF:+$DEBUG_OFF,}clearance ;;
         edge_off) export DEBUG_OFF=${DEBUG_OFF:+$DEBUG_OFF,}edge ;;
         no_constraints) export NO_CONSTRAINTS=1 ;;                    # no pair / connector-edge table
-        seq_fixed)                                                    # exactly the situation of the full placement: every part the earlier zones placed stays where the run put it
+        preload)                                                      # the real neighbours: every part the failed run placed outside this zone stays where it was (barrier parts included)
             [ -f "$src/plan23_sequential.json" ] || { echo "missing plan23_sequential.json"; exit 1; }
-            extra_patch=$($PY - "$src" "$out" "$zone" "$extra_patch" <<'PYEOF'
-import json, sys
-src, out, zone, patch = sys.argv[1:5]
-patch = json.loads(patch)
-fixed = json.load(open(f'{src}/trunk_first/hv_place_final.json'))['parts']
-placed = json.load(open(f'{src}/plan23_sequential.json'))['parts']
-floorplan = json.load(open(f'{out}/floorplan.json'))
-others = {r: v for r, v in placed.items() if v.get('zone', '').split('#')[0] != zone}
-json.dump({'parts': {**fixed, **others}}, open(f'{out}/trunk_first/placed_so_far.json', 'w'))
-patch.update(fixed_from='trunk_first/placed_so_far.json', fixed_parts=sorted(set(floorplan['fixed_parts']) | set(others)))
-print(json.dumps(patch))
-PYEOF
-)
-            only_zones=$zone ;;
+            export PRELOAD_PLACED=$src/plan23_sequential.json; only_zones=$zone ;;
+        first_*)                                                      # first_T2: solve_first, T2 alone before the rest of the zone
+            extra_patch=$($PY -c "import json,sys; d=json.loads(sys.argv[1]); d.setdefault('solve_first', {}).setdefault(sys.argv[2], []).append(sys.argv[3]); print(json.dumps(d))" "$extra_patch" "$zone" "${switch#first_}") ;;
+        borrow)                                                       # the zone may also use free space of the touching high-voltage zones Z3 / Z4
+            extra_patch=$($PY -c "import json,sys; d=json.loads(sys.argv[1]); d['borrow']={sys.argv[2]: ['Z3_Rectifier_Bus','Z4_IPM_Motor']}; print(json.dumps(d))" "$extra_patch" "$zone") ;;
+        retry) export AUTO_RETRY=1 ;;                                 # with the automatic second try (no zone-edge inset), as in the real run
         *) echo "unknown switch $switch"; exit 1 ;;
     esac
 done
 cd "$data/stage2_cpsat"
 SEQUENTIAL=1 FEASIBILITY_ONLY=1 ONLY_ZONES=$only_zones FLOORPLAN_PATCH=$extra_patch $PY module_place.py "$out/floorplan.json" "$out/result.json" "$seconds" > "$out/log.txt" 2>&1
-status=$(grep -E ' parts +[0-9]+ loops +[0-9]+ decaps +[0-9]+ ' "$out/log.txt" | tail -1)
 {
     echo "experiment $exp on $zone, variant $tag, $seconds s per 30 parts"
-    echo "$status"
-    grep -E "soft pour corridors|pairs [0-9]+, over|borrowed|rescue" "$out/log.txt" | tail -4
+    grep -E "^preloaded|preload:" "$out/log.txt" | head -3
+    # one line per solve (a solve_first zone has two: the first pass and the rest), then what the solver said about corridors, pairs, retries
+    grep -E " parts +[0-9]+ loops +[0-9]+ decaps +[0-9]+ |no solution in|rescue|borrowed|Traceback|Error" "$out/log.txt" | tail -12
 } | tee "$out/summary.txt"

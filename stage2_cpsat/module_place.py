@@ -29,6 +29,10 @@ if os.environ.get('FLOORPLAN_PATCH'): FLOORPLAN.update(json.loads(os.environ['FL
 # (run 6, diagnose_infeasible: T2 [THT 19.8 x 10.7 mm] has no place left in Z2 beside the fixed T1 / RL1 / R89 / R53)
 for ref_, zone_ in FLOORPLAN.get('zone_override', {}).items():
     if ref_ in zone_of: zone_of[ref_] = zone_
+# borrow {zone: [zones]} (sequential runs): the parts of a zone may also stand in the free space of these touching zones of the same voltage domain,
+# BORROW_PENALTY per part (12-05: Z5 is the last high-voltage zone, T3 and T2 take most of it, while Z3 / Z4 keep gaps beside it); parts the
+# earlier zones placed there are obstacles like in a joint solve
+BORROW = FLOORPLAN.get('borrow', {})
 # a zone is a rectangle [x0, y0, x1, y1] or a rectilinear polygon given as a list of rectangles (12-05, qogir: plan zones
 # as polygons); the extra rectangles become sub-zones "<zone>#2", "<zone>#3" that the zone's parts use without penalty
 ZR, SUBZONES = {}, {}
@@ -324,17 +328,48 @@ def edge_is_internal(rect, k, group):
         if k == 1 and abs(o[3] - rect[1]) <= q(1.0) and o[0] < rect[2] and o[2] > rect[0]: return True
         if k == 3 and abs(o[1] - rect[3]) <= q(1.0) and o[0] < rect[2] and o[2] > rect[0]: return True
     return False
+def register_placed(r, p, x, y):
+    """a part of the chosen option p at (x, y) (Q units): its pads become fixed points, its boxes obstacles for the groups that follow"""
+    for num, (px, py) in p['pads'].items(): fixed_pin[(r, num)] = (x + px, y + py)
+    fixed_pin[(r, 'centre')] = (x + p['w'] // 2, y + p['h'] // 2)
+    def absolute(box): return None if box is None else (x + box[0], y + box[1], x + box[2], y + box[3])
+    placed[r] = dict(side=p['side'], box=(x, y, x + p['w'], y + p['h']), tht_box=absolute(p['tht_box']), tht_boxes=[absolute(b) for b in p['tht_boxes']], pad_box=absolute(p['pad_box']), hv_box=absolute(p['hv_box']),
+                     primary_box=absolute(p['primary_box']), secondary_box=absolute(p['secondary_box']))
 hint_data = json.load(open(os.environ['HINT'])) if os.environ.get('HINT') else {}
 hint = hint_data.get('parts', {})
-for group in GROUPS:
+# solve_first {zone: [refs]} (12-05, Z5 of 10:3 / 8:3 / 10:2: with the big THT transformer T2 among its 44 parts the zone had no solution in 700 s, without it one in 8 s):
+# these parts of the zone are solved alone first (with the objective), the rest of the zone then around them. Nothing is relaxed, but the
+# solver no longer has to find the place of the biggest part and the packing of the 43 others in one search.
+SOLVE_FIRST = FLOORPLAN.get('solve_first', {})
+if os.environ.get('PRELOAD_PLACED'):   # quick single-zone experiments with the real neighbours (pipeline/zone_experiment.sh): the parts of an earlier result stay where they were
+    solving = {r for group_ in GROUPS for r in comps if zone_of[r] in group_}
+    loaded = 0
+    for r, v in json.load(open(os.environ['PRELOAD_PLACED']))['parts'].items():
+        if r not in comps or r in solving or v.get('block'): continue   # members of a heatsink block are inside the block's own entry
+        k = next((i for i, p_ in enumerate(OPTIONS[r]) if p_['side'] == v.get('side', 'F') and p_['th'] == v['rot']), None)
+        if k is None: print('    preload: no option for', r, v.get('side'), v.get('rot')); continue
+        p_ = OPTIONS[r][k]; register_placed(r, p_, q(v['cx']) - q(p_['centre'][0]), q(v['cy']) - q(p_['centre'][1])); loaded += 1
+    print('preloaded', loaded, 'placed parts from', os.environ['PRELOAD_PLACED'], flush=True)
+QUEUE = []
+for group_ in GROUPS:
+    first_ = {r for z_ in group_ for r in SOLVE_FIRST.get(z_.split('#')[0], [])}
+    if first_: QUEUE += [dict(group=group_, kind='first', first=first_), dict(group=group_, kind='rest', first=first_)]
+    else: QUEUE.append(dict(group=group_, kind=None, first=set()))
+# AUTO_RETRY (default on): a zone without a solution (after the rescue solve) is tried once more with its zone-edge inset off; the run only stops when that fails too
+AUTO_RETRY = os.environ.get('AUTO_RETRY', '1') != '0'
+while QUEUE:
+    item = QUEUE.pop(0); group = item['group']
     z = group[0]
     refs = [r for r in comps if zone_of[r] in group]
+    if item['kind'] == 'first': refs = [r for r in refs if r in item['first']]
+    elif item['kind'] == 'rest': refs = [r for r in refs if r not in item['first']]
     if ONLY_PARTS is not None: refs = [r for r in refs if r in ONLY_PARTS]   # trunk-first: place the high-current parts alone
     if not refs: continue
     if os.environ.get('SHOW_MEMBERS'): print('    MEMBERS', json.dumps({'group': group, 'fixed': [r for r in refs if r in FIXED_PARTS], 'flexible': [r for r in refs if r not in FIXED_PARTS]}), flush=True)
     # variable domain = bounding box of every rectangle the group's parts may use, borrowed band halves included
     # (before, the band halves lay outside the domain of Z6 / Z7 parts, so U3's decaps could never reach U3)
-    usable = [ZR[g] for g in group] + [rect for name, rect in band_halves.items() if any(band_side_of(g) == name and touching(rect, ZR[g]) for g in group)]
+    lend = [s_ for z_ in group for name in BORROW.get(z_.split('#')[0], []) for s_ in SUBZONES.get(name, [name]) if s_ in ZR and s_ not in group]   # zones this group may borrow from
+    usable = [ZR[g] for g in group + lend] + [rect for name, rect in band_halves.items() if any(band_side_of(g) == name and touching(rect, ZR[g]) for g in group)]
     zx0, zy0 = min(r_[0] for r_ in usable), min(r_[1] for r_ in usable)
     zx1, zy1 = max(r_[2] for r_ in usable), max(r_[3] for r_ in usable)
     m = cp_model.CpModel(); V = {}
@@ -376,7 +411,7 @@ for group in GROUPS:
                 v = m.new_int_var(zx0 - 400 if k % 2 == 0 else zy0 - 400, (zx1 if k % 2 == 0 else zy1) + 400, f'{r}hb{k}')
                 m.add(v == (x if k % 2 == 0 else y) + expr(o, [p['hv_box'][k] for p in opts])); hb.append(v)
         home = zone_of[r]; own = SUBZONES.get(home, [home])
-        allowed = list(own) + [g for g in group if g not in own and any(touching(ZR[g], ZR[o_]) for o_ in own)]
+        allowed = list(own) + [g for g in group + lend if g not in own and any(touching(ZR[g], ZR[o_]) for o_ in own)]
         allowed += [name for name, rect in band_halves.items() if band_side_of(home) == name and touching(rect, ZR[home])]
         d = [m.new_bool_var(f'{r}in{g}') for g in allowed]; m.add_exactly_one(d)
         overhang = comps[r].get('overhang', False)
@@ -764,7 +799,7 @@ for group in GROUPS:
     if soft_violations: terms.append(KEEPOUT_PENALTY * sum(v for _, _, v in soft_violations))
     # a feasibility run drops the objective (first solution only), except for the barrier parts: they solve in a second and the parts of
     # the other zones are placed around their real position (T3 takes a quarter of Z5; a pre-check without it said "room" 12-05)
-    feasibility_only = bool(os.environ.get('FEASIBILITY_ONLY')) and group != [BZ]
+    feasibility_only = bool(os.environ.get('FEASIBILITY_ONLY')) and group != [BZ] and item['kind'] != 'first'
     if not feasibility_only: m.minimize(sum(terms))
     elif soft_violations: m.minimize(KEEPOUT_PENALTY * sum(v for _, _, v in soft_violations))   # feasibility run: fewest given-up corridors
     solver = cp_model.CpSolver(); solver.parameters.max_time_in_seconds = SECONDS * max(1.0, len(refs) / 30); solver.parameters.num_workers = os.cpu_count() or 8
@@ -796,7 +831,7 @@ for group in GROUPS:
             print('    rescue failed:', error, flush=True)
     if os.environ.get('LADDER_CORE') and status == cp_model.INFEASIBLE:
         print('    ladder core:', [m.proto.variables[i].name for i in solver.sufficient_assumptions_for_infeasibility()])
-    print(f'{"+".join(g[:3] for g in group):22s} parts {len(refs):3d} loops {nloop:2d} decaps {ndecap:3d} {solver.status_name(status)} {solver.wall_time:.0f}s objective {solver.objective_value if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None}', flush=True)
+    print(f'{"+".join(g[:3] for g in group):22s} parts {len(refs):3d} loops {nloop:2d} decaps {ndecap:3d} {solver.status_name(status)} {solver.wall_time:.0f}s objective {solver.objective_value if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) else None}' + (f'   [{item["kind"]} pass: {" ".join(sorted(item["first"]))}]' if item['kind'] else ''), flush=True)
     if soft_violations and status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         given_up = sorted({(r, layer) for r, layer, v in soft_violations if solver.value(v)})
         print(f'    soft pour corridors: {len(given_up)} of {len(soft_violations)} part-layers overlap a foreign corridor', given_up if given_up else '', flush=True)
@@ -818,6 +853,11 @@ for group in GROUPS:
     elif hint_rows is not None:
         print('    joint solve failed: keeping the hint', flush=True); use_hint = True
     else:
+        retry_zones = {g.split('#')[0] for g in group} - INSET_OFF_ZONES
+        if AUTO_RETRY and retry_zones and not item.get('retried'):
+            INSET_OFF_ZONES.update(retry_zones); item['retried'] = True; QUEUE.insert(0, item)
+            print(f'    no solution in {solver.wall_time:.0f} s: trying {", ".join(sorted(retry_zones))} once more without the zone-edge inset', flush=True)
+            continue
         for g in group: result[g] = None
         if os.environ.get('STOP_ON_FAIL'): break   # the plan is lost already: do not spend the other zones' solve time
         continue
@@ -837,11 +877,7 @@ for group in GROUPS:
         if placed_zone.split('#')[0] != zone_of[r]: print('    borrowed:', r, zone_of[r], '->', placed_zone)
         result[r] = dict(cx=round((x + q(p['centre'][0])) / Q, 3), cy=round((y + q(p['centre'][1])) / Q, 3), rot=p['th'], side=p['side'],
                          zone=placed_zone, home_zone=zone_of[r])
-        for num, (px, py) in p['pads'].items(): fixed_pin[(r, num)] = (x + px, y + py)
-        fixed_pin[(r, 'centre')] = (x + p['w'] // 2, y + p['h'] // 2)
-        def absolute(box): return None if box is None else (x + box[0], y + box[1], x + box[2], y + box[3])
-        placed[r] = dict(side=p['side'], box=(x, y, x + p['w'], y + p['h']), tht_box=absolute(p['tht_box']), tht_boxes=[absolute(b) for b in p['tht_boxes']], pad_box=absolute(p['pad_box']), hv_box=absolute(p['hv_box']),
-                         primary_box=absolute(p['primary_box']), secondary_box=absolute(p['secondary_box']))
+        register_placed(r, p, x, y)
 json.dump({'zones_mm': {z: [v / Q for v in r] for z, r in ZR.items()}, 'parts': expand_blocks({k: v for k, v in result.items() if k in comps}),
            'failed_zones': [z for z, v in result.items() if v is None],
            'corridor_overlaps': corridor_overlaps,
