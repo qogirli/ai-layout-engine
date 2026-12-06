@@ -81,5 +81,26 @@ for name in OUTER_ONLY:
     else:
         new_block = block[:circuit + len('(circuit')] + '\n        (use_layer F.Cu B.Cu)' + block[circuit + len('(circuit'):]
     text = text[:match.start()] + new_block + text[block_end + 1:]; restricted.append(name)
+# Board-edge clearance (12-06): Freerouting keeps its copper only 0.40-0.44 mm from the board outline, the board rule is 0.5 mm (the 10:3 board had 7
+# copper_edge_clearance errors along the bottom edge) and the router has no edge-clearance setting of its own. So it gets the outline moved inwards by
+# EDGE_SHRINK_MM (default 0.15 mm, 0 = off); the KiCad board keeps its real outline. Needs shapely, the DSN stays as it is without it.
+edge_shrink_mm = float(os.environ.get('EDGE_SHRINK_MM', '0.15'))
+edge_note = 'off'
+boundary_match = re.search(r'\(boundary\s*\(path\s+pcb\s+0\s+([^)]*)\)', text) if edge_shrink_mm > 0 else None
+if boundary_match:
+    try:
+        from shapely.geometry import Polygon
+        from shapely.geometry.polygon import orient
+        numbers = [float(number) for number in boundary_match.group(1).split()]
+        outline = Polygon(list(zip(numbers[0::2], numbers[1::2])))
+        inner = outline.buffer(-edge_shrink_mm * units_per_mm)
+        if inner.geom_type != 'Polygon' or inner.is_empty or not 0.9 < inner.area / outline.area < 1.0:
+            raise ValueError(f'the shrunk outline is not one polygon of nearly the same size ({inner.geom_type}, area ratio {inner.area / outline.area:.3f})')
+        inner = orient(inner, 1.0 if outline.exterior.is_ccw else -1.0)   # same direction as KiCad wrote it
+        coordinates = ' '.join(f'{x:.1f} {y:.1f}' for x, y in inner.exterior.coords)
+        text = text[:boundary_match.start(1)] + coordinates + text[boundary_match.end(1):]
+        edge_note = f'{edge_shrink_mm} mm inwards, {len(inner.exterior.coords) - 1} points (was {len(outline.exterior.coords) - 1})'
+    except Exception as error:   # no shapely, odd outline: keep the exported one
+        edge_note = f'not done: {error}'
 dsn_path.write_text(text, encoding='utf-8')
-print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', restricted, '| isolation rule pseudo nets:', iso_nc_pins)
+print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', restricted, '| isolation rule pseudo nets:', iso_nc_pins, '| router outline shrink:', edge_note)
