@@ -12,7 +12,8 @@ two layers together with vias before and after it: the current divides over two 
     (at least the clearance of a pour) to the copper and the pours of other nets on that layer, half of it (at least 0.5 mm) in plan view to the copper
     of other nets on the outer layer next to it (0.2 mm of board lie between the two), the whole of it on every layer for a pair with an isolation
     distance, 1 mm to the board edge, holes and keepout areas;
-  - at each end of the neck up to six vias on a 1.3 mm lattice join the stack and the pour, nearest to the neck first; a via keeps the preferred
+  - at each end of the neck vias on a 1.3 mm lattice join the stack and the pour, nearest to the neck first: as many as half of the current of the
+    trunk needs at 0.6 A a via (at least six) where they fit, and no joint with fewer than that current needs at 1.4 A a via; a via keeps the preferred
     distances on every layer and does not cut a plane in two (the rules of the step that adds vias to the arrays). An array of the net that stands
     at an end already, and a plated-through pad of the net under the stack, join the layers as well. A stack is laid only if two of its joints
     have the neck between them (else it would be no second way past the neck).
@@ -49,8 +50,9 @@ env['rebuild_tree']()
 EDGE, MARGIN, PLANE_MARGIN, REACH, OWN_GAP, SLOT, THIN, PER_END, ISOLATION, ZONE_CLEARANCE = 1.0, 0.05, 0.3, 4.0, 0.3, 0.3, 0.6, 6, 5.0, 0.5
 inside = outline.buffer(-EDGE) if outline is not None else None
 OUTER = [COPPER[0], COPPER[-1]]; STACK_LAYERS = [layer for layer in COPPER if layer not in OUTER and layer not in PLANE_LAYERS]
-width = {}
-for trunk in trunks.get('trunks', []): width[trunk['net']] = max(width.get(trunk['net'], 0.0), float(trunk['width_mm']))
+width = {}; amps = {}
+for trunk in trunks.get('trunks', []):
+    width[trunk['net']] = max(width.get(trunk['net'], 0.0), float(trunk['width_mm'])); amps[trunk['net']] = max(amps.get(trunk['net'], 0.0), float(trunk.get('amps') or 0))
 
 
 def polygons(geom):
@@ -155,30 +157,43 @@ for part, index, fill in sorted(found, key=lambda entry: (-round(entry[0].area, 
             stack = stack.simplify(0.005)
             # the ends: the wide pour before and after the neck, under the stack
             joints = []; vias_here = []; cuts_here = {}; row['ends'] = []; blocked.clear()   # joints: (point, vias) of every place that joins the stack to the pour
+            share = amps.get(net, 0.0) / 2   # the stack is taken to carry up to half of the current of the trunk: its joints need the vias for that
+            most = max(PER_END, math.ceil(share / 0.6)); least = max(2, math.ceil(share / 1.4))   # (the step that adds vias by the simulated current comes after this one)
             for end in [piece for piece in polygons(corridor.difference(part.buffer(0.2, 8))) if piece.area >= 1.0]:
                 under = end.intersection(stack); usable = under.buffer(-(VIA / 2 + 0.25), 8)
                 there = [items[other].ends[0] for other in nearby(under) if items[other].alive and items[other].kind == 'via' and items[other].net == net and under.contains(Point(items[other].ends[0]))] if not under.is_empty else []
                 taken = []; spots = []
-                if len(there) < 4 and not usable.is_empty:   # (an array of the net that stands there joins the layers already)
+                if len(there) < most and not usable.is_empty:   # (an array of the net that stands there joins the layers already)
                     x0, y0, x1, y1 = usable.bounds
                     spots = [(round(i * PITCH, 4), round(j * PITCH, 4)) for i in range(math.floor(x0 / PITCH), math.ceil(x1 / PITCH) + 1) for j in range(math.floor(y0 / PITCH), math.ceil(y1 / PITCH) + 1)]
                     spots = sorted((spot for spot in spots if usable.contains(Point(spot))), key=lambda spot: (round(part.distance(Point(spot)), 3), spot))
                     for spot in spots:
-                        if len(there) + len(taken) >= PER_END: break
+                        if len(there) + len(taken) >= most: break
                         saved = len(new_vias); new_vias.extend((net, other) for other in vias_here)   # the vias of the other end of this stack count as set
                         cuts = via_fits(net, spot); del new_vias[saved:]
                         if cuts is None: continue
                         taken.append(spot); vias_here.append(spot); cuts_here.update(cuts); plane_shape.update(cuts)
                 row['ends'].append([round(end.area, 1), round(under.area, 1), len(there), len(spots), len(taken)])   # mm2 of the end, of it under the stack, vias of the net there, lattice places, new vias
                 points = there + taken
-                if len(points) >= 2: joints.append(((sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points)), len(points)))
+                if len(points) >= least: joints.append(((sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points)), len(points)))
                 else:
                     for spot in taken: vias_here.remove(spot)
+            # an array of the net that stands in the pour under the stack (also in the neck itself: a pour that is narrow from end to end) is a joint too
+            standing = [items[other].ends[0] for other in nearby(stack) if items[other].alive and items[other].kind == 'via' and items[other].net == net
+                        and stack.contains(Point(items[other].ends[0])) and fill.buffer(0.01).contains(Point(items[other].ends[0]))]
+            while standing:
+                group = [standing.pop()]; grew = True
+                while grew:
+                    grew = False
+                    for other in standing[:]:
+                        if any(math.dist(other, member) <= 1.5 * PITCH for member in group): group.append(other); standing.remove(other); grew = True
+                centre = (sum(p[0] for p in group) / len(group), sum(p[1] for p in group) / len(group))
+                if len(group) >= least and all(math.dist(centre, point) > 2 * PITCH for point, count in joints): joints.append((centre, len(group)))
             through = [it for it in pads if it.geom.intersection(stack).area > 0.25 * it.geom.area]   # a plated-through pad of the net under the stack joins the layers
             joints += [((it.geom.centroid.x, it.geom.centroid.y), 0) for it in through]
             row['pads'] = [[it.ref, round(it.geom.intersection(stack).area / it.geom.area, 2)] for it in pads]; row['vias_blocked_by'] = dict(blocked)
             across = part.buffer(wanted / 4, 8)   # two joints with the neck between them: the stack is a second way past the neck
-            if not any(LineString([first[0], second[0]]).intersection(across).length > 0.5 for i, first in enumerate(joints) for second in joints[i + 1:]):
+            if not any(math.dist(first[0], second[0]) >= 3.0 and LineString([first[0], second[0]]).intersection(across).length > 0.5 for i, first in enumerate(joints) for second in joints[i + 1:]):
                 row['why'] = 'not joined on both sides of the neck on ' + stack_layer
                 for cut_index in cuts_here:   # the planes as they were, cut again around the vias of the earlier stacks of this run
                     plane = items[cut_index].geom
