@@ -39,7 +39,7 @@ preset = json.load(open('rules/route_presets.json', encoding='utf-8'))[sys.argv[
 names = {'class_widths': 'CLASS_WIDTHS', 'class_vias': 'CLASS_VIAS', 'clearances': 'CLEARANCES', 'base_clearance': 'BASE_CLEARANCE_MM', 'edge_clearances': 'EDGE_CLEARANCES',
          'min_track_width': 'MIN_TRACK_WIDTH_MM', 'rescue_preferred': 'RESCUE_PREFERRED', 'net_classes': 'NET_CLASSES', 'inner_plane_clearance': 'INNER_PLANE_CLEARANCE_MM',
          'plane_zone_clearance': 'PLANE_ZONE_CLEARANCE_MM', 'edge_shrink': 'EDGE_SHRINK_MM', 'pour_guard': 'POUR_GUARD', 'smd_via_keepout': 'SMD_VIA_KEEPOUT_MM',
-         'rescue_edge_preferred': 'RESCUE_EDGE_PREFERRED', 'rescue_protect_pours': 'RESCUE_PROTECT_POURS'}
+         'rescue_edge_preferred': 'RESCUE_EDGE_PREFERRED', 'rescue_protect_pours': 'RESCUE_PROTECT_POURS', 'pad_pair_nudge': 'PAD_PAIR_NUDGE_MM'}
 for key, name in names.items():
     if key in preset: print('export %s=%s' % (name, shlex.quote(preset[key] if isinstance(preset[key], str) else json.dumps(preset[key]))))
 " "$1")" || return 1

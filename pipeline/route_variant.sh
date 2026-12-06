@@ -39,6 +39,12 @@ else
     note "CP15 rebuilt"
 fi
 [ -n "${PLANE_ZONE_CLEARANCE_MM:-}" ] && $PY stage2_kicad/zone_clearance.py "stage2_kicad/cand_$name.kicad_pcb" plane_ "$PLANE_ZONE_CLEARANCE_MM" >> "$out/build.log" 2>&1
+# pad pairs of two different parts that stand closer than the rule of their classes: one of the two parts is pushed aside (PAD_PAIR_NUDGE_MM = the largest move
+# allowed), before the pours and the routing. The note holds counts only; the parts and distances are in pad_pair_nudge.json
+if [ -n "${PAD_PAIR_NUDGE_MM:-}" ]; then
+    $PY "$pipeline_dir/pad_pair_nudge.py" "stage2_kicad/cand_$name.kicad_pcb" "stage2_kicad/cand_$name.kicad_pcb" --max "$PAD_PAIR_NUDGE_MM" --trunks "$src/trunks_CP15.json" --report "$out/pad_pair_nudge.json" > "$out/pad_pair_nudge.log" 2>&1
+    note "$(grep '^pad pair nudge:' "$out/pad_pair_nudge.log" | tail -1)"
+fi
 $KICAD_PYTHON stage3_pi/apply_trunks.py "stage2_kicad/cand_$name.kicad_pcb" "$src/trunks_CP15.json" "stage2_kicad/cand_$tname.kicad_pcb" > "$out/apply_trunks.log" 2>&1
 [ -f "stage2_kicad/cand_$tname.kicad_pcb" ] || { note "apply_trunks failed (see apply_trunks.log)"; exit 0; }
 copy_sidecars "cand_$name" "cand_$tname"
