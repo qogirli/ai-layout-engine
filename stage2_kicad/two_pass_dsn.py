@@ -8,8 +8,10 @@ Pass 1 routes only the critical, block-internal nets (power loops, gate drive, c
 Pass 2 routes the rest around the pass-1 copper, which must not move:
     python two_pass_dsn.py protect full_with_pass1_wiring.dsn out.dsn
   marks every wire and via already in the (wiring ...) section as (type protect).
-Critical nets = nets of the same-net pairs in rules/placement_constraints.json plus the power-loop nets below,
-minus the ground planes (PGND / SGND go to the In1 planes through vias) and nets with more than MAX_PINS pins."""
+Critical nets = nets of the same-net pairs in rules/placement_constraints.json plus the power-loop nets below, plus the nets of the route feedback
+(env EXTRA_CRITICAL_NETS, comma list: nets that broke the detour / via limits C12 / C13 in the previous routed board, so that the next route lays them
+first on the free board instead of last around everything else), minus the ground planes (PGND / SGND go to the In1 planes through vias) and nets with
+more than MAX_PINS pins."""
 import sys, re, json, os
 
 POWER_LOOP_NETS = {'$2N4276', '$2N3081', '$2N3095', '$2N3103', '$2N3091', '$2N4274', '$2N4535', 'NS+', '$2N4696', '$2N4588',
@@ -37,7 +39,10 @@ def critical(source, destination, constraints_path):
         for pair in json.load(open(constraints_path, encoding='utf-8'))['pairs']:
             a, b = pad_net.get(pair['a']), pad_net.get(pair['b'])
             if a and a == b: nets.add(a)
+    feedback = {n for n in os.environ.get('EXTRA_CRITICAL_NETS', '').split(',') if n}
+    nets |= feedback
     keep = {n for n in nets if n not in EXCLUDED and pin_count.get(n, 0) <= MAX_PINS}
+    if feedback: print(f'route feedback: {len(feedback)} nets asked for, {len(feedback & keep)} routed in pass 1 (the rest is a ground plane net or has more than {MAX_PINS} pins)')
     network = text.index('(network')
     network_end = matching_paren(text, network)
     out, position, later_classes, moved = [], network, [], 0

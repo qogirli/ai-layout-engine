@@ -63,7 +63,11 @@ work=stage2_kicad/work/$tname; board=stage2_kicad/cand_$tname.kicad_pcb
 $KICAD_PYTHON stage2_kicad/stage2c_dsn.py "$board" "$work/full.dsn" > "$out/dsn_pass1.log" 2>&1
 cp "$work/full.dsn" "$out/full.dsn"
 note "DSN: $(grep -c "(plane" "$work/full.dsn") plane entries, $(grep -c "(use_layer" "$work/full.dsn") use_layer entries, $(grep -c "NC_" "$work/full.dsn") pseudo-net lines (isolation rule ${ISOLATION_RULE:-0})"
-$PY stage2_kicad/two_pass_dsn.py critical "$work/full.dsn" "$work/pass1.dsn" >> "$out/dsn_pass1.log" 2>&1
+# route feedback (C12 / C13): results/stage3/CP15/variant_<tag>/route_feedback.json {"critical_nets": [...]} = nets that broke the detour / via limits in the previous
+# routed board of this placement; pass 1 lays them first on the free board. Only the count goes to the (public) log.
+extra_critical=$($PY -c "import json, os, sys; p = sys.argv[1]; print(','.join(json.load(open(p, encoding='utf-8')).get('critical_nets', [])) if os.path.exists(p) else '')" "$src/route_feedback.json" 2>/dev/null)
+[ -n "$extra_critical" ] && note "route feedback: $(echo "$extra_critical" | tr ',' '\n' | wc -l) more nets in pass 1 (route_feedback.json)"
+EXTRA_CRITICAL_NETS=$extra_critical $PY stage2_kicad/two_pass_dsn.py critical "$work/full.dsn" "$work/pass1.dsn" >> "$out/dsn_pass1.log" 2>&1
 if ! route "$work/pass1.dsn" "$work/pass1.ses" "$passes1" "$(tr -d '\r\n' < "$work/pass1.dsn.later_classes")"; then note "Freerouting pass 1 wrote no session"; cp "$work"/*.log "$out/" 2>/dev/null; exit 0; fi
 $KICAD_PYTHON stage2_kicad/stage2b_import_ses.py "$board" "$work/pass1.ses" "stage2_kicad/${tname}_pass1.kicad_pcb" > "$out/import_pass1.log" 2>&1
 copy_sidecars "cand_$tname" "${tname}_pass1"
