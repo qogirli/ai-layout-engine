@@ -17,7 +17,7 @@ person at the layout tool picks the part up and puts it down where its pads look
   - the part stays where it is when no legal place is cheaper than its present one.
 The completion router then joins the pads; what it cannot join shows up in the corridor report again.
 
-PLAN.json: {"relay_nets": [net, ...], "drop_doubling_tracks_of": [net, ...], "parts": [{"ref": "R1", "radius": 12, "rotations": [0, 90, 180, 270], "around": "net" | "R2.1" | [x, y], "shift": [dx, dy], "rotate": deg}]}
+PLAN.json: {"relay_nets": [net, ...], "drop_doubling_tracks_of": [net, ...], "drop_doubling_max_width_mm": 1.0, "parts": [{"ref": "R1", "radius": 12, "rotations": [0, 90, 180, 270], "around": "net" | "R2.1" | [x, y], "shift": [dx, dy], "rotate": deg}]}
   "shift" / "rotate": this move and no search. "force": the best legal place of the search is taken even when the cost says the part could stay. "around": the centre of the search ("net": the copper of the part's net with the fewest pads that is nearest)."""
 import sys, os, re, json, math, collections
 
@@ -163,7 +163,9 @@ def cost_of(ref, geoms, targets, distance):
 order = [entry['ref'] for entry in plan.get('parts', [])]; dead, moves, report = [], {}, []
 # "drop_doubling_tracks_of": [net, ...]: a track of such a net that only doubles its pour (the net keeps every connection without it) is taken out. The pour is
 # the planned path of the current; the extra track of the autorouter beside it can shut the way of a neighbour (12-06: a branch boxed in by such a track).
-doubling = 0
+# "drop_doubling_max_width_mm": only tracks up to this width (12-06: a thin branch track that closes a loop with a pour of 11 A carried a quarter of the current,
+# because the current divides by the resistance of the two ways, not by what the copper was planned for)
+doubling = 0; doubling_limit = float(plan.get('drop_doubling_max_width_mm') or 0)
 # "relay_nets": [net, ...]: every free track / via of such a net is taken out; the completion router lays the net again, shortest joint first (a net the
 # autorouter led a long way round while the direct way was still taken by copper that has gone since)
 relaid = 0
@@ -176,6 +178,7 @@ for net in plan.get('drop_doubling_tracks_of', []):
     before = pieces()
     for i, it in enumerate(items):
         if not it.alive or it.net != net or it.kind not in ('track', 'via') or it.locked: continue
+        if doubling_limit and (it.kind != 'track' or it.width > doubling_limit + 1e-9): continue   # with a limit only the thin tracks go: the vias of an array and a wide bridge between two pours stay
         it.alive = False; env['rebuild_tree']()
         if pieces() == before: dead.append(i); doubling += 1
         else: it.alive = True

@@ -43,7 +43,7 @@ from shapely.ops import unary_union, nearest_points
 items, clearance_of, outline, holes, nearby, zone_outlines = (env[k] for k in ('items', 'clearance_of', 'outline', 'holes', 'nearby', 'zone_outlines'))
 HOLE_CLEARANCE, largest_clearance = env['HOLE_CLEARANCE'], env['largest_clearance']
 env['rebuild_tree']()
-STEP, EDGE, MARGIN, SLIVER, SLOT, SMALL_BAND = 0.5, 1.0, 0.05, 0.3, 0.3, 0.2
+STEP, EDGE, MARGIN, SLIVER, SLOT, SMALL_BAND, OWN_GAP = 0.5, 1.0, 0.05, 0.3, 0.3, 0.2, 0.3
 wanted_width = {}
 for trunk in trunks.get('trunks', []): wanted_width[trunk['net']] = max(wanted_width.get(trunk['net'], 0.0), float(trunk['width_mm']) * FACTOR)
 inside = outline.buffer(-EDGE) if outline is not None else None
@@ -80,16 +80,18 @@ for index in order:
         if it.kind == 'keepout': cut.append(it.geom.buffer(0.2, 4)); continue
         cut.append(it.geom.buffer(max(clearance_of(net, it.net, True), zone_clearance) + MARGIN, 8))
     for other, entry in enumerate(zone_outlines):
-        if other != index and entry[2] == layer and entry[0] != net and shapes[other].distance(shape) < 2 * reach:
-            cut.append(shapes[other].buffer(max(clearance_of(net, entry[0], True), zone_clearance, entry[4]) + MARGIN, 8))
+        if other == index or entry[2] != layer or shapes[other].distance(shape) > 2 * reach: continue
+        if entry[0] == net: cut.append(shapes[other].buffer(OWN_GAP, 8))   # another pour of the net: the check of KiCad takes two zones of one priority that overlap as an error, on one net too
+        else: cut.append(shapes[other].buffer(max(clearance_of(net, entry[0], True), zone_clearance, entry[4]) + MARGIN, 8))
     cut += [hole.buffer(max(HOLE_CLEARANCE, zone_clearance) + MARGIN, 8) for hole in holes if hole.distance(shape) < reach]
     allowed = inside.intersection(region).difference(unary_union(cut)) if cut else inside.intersection(region)
-    grown = shape; wider = shape; width = STEP
-    while width <= target + 1e-9:   # the band of the outline whose width lies between width - STEP and width grows by what it lacks
+    grown = shape; wider = shape; below = 0.0
+    levels = [k * STEP for k in range(1, int(target / STEP + 1e-9) + 1)]; levels += [target] if target - (levels[-1] if levels else 0.0) > 0.05 else []
+    for width in levels:   # the band of the outline whose width lies between the level below and this one grows by what it lacks
         at_least = opening(shape, width).intersection(shape)
         band = [piece for piece in polygons(wider.difference(at_least)) if piece.area >= SMALL_BAND]   # the corners of a wide part are no band
-        if band: grown = grown.union(unary_union(band).buffer((target - (width - STEP / 2)) / 2, 8).intersection(allowed))
-        wider = at_least; width += STEP
+        if band: grown = grown.union(unary_union(band).buffer((target - (below + width) / 2) / 2, 8).intersection(allowed))
+        wider = at_least; below = width
     grown = grown.buffer(-SLIVER, 8).buffer(SLIVER, 8).intersection(allowed.union(shape)).union(shape)
     grown = unary_union([piece for piece in polygons(grown) if piece.intersects(shape)])
     for _ in range(40):   # a zone keeps one simple outline: a hole gets a slot to the outside
@@ -103,8 +105,9 @@ for index in order:
         grown = grown.difference(LineString([(a.x - ux * 0.2, a.y - uy * 0.2), (b.x + ux * 0.2, b.y + uy * 0.2)]).buffer(SLOT / 2, 4))
     pieces = [piece for piece in polygons(grown) if piece.intersects(shape)]
     piece = max(pieces, key=lambda p: p.area).simplify(0.005) if pieces else shape
-    if piece.interiors or not piece.is_valid or not piece.buffer(0.01).contains(shape) or piece.area < shape.area + 0.5:   # nothing gained or not one simple outline: as it was
-        rows.append({'pour': zone_name, 'layer': layer, 'narrow_mm2': [round(before, 1), round(before, 1)], 'added_mm2': 0.0}); continue
+    why = 'hole left' if piece.interiors else 'not valid' if not piece.is_valid else 'old outline cut' if not piece.buffer(0.01).contains(shape) else 'no room' if piece.area < shape.area + 0.5 else ''
+    if why:   # nothing gained or not one simple outline: as it was
+        rows.append({'pour': zone_name, 'layer': layer, 'narrow_mm2': [round(before, 1), round(before, 1)], 'added_mm2': 0.0, 'why': why}); continue
     shapes[index] = piece; new_shape[(zone_name, layer)] = piece
     rows.append({'pour': zone_name, 'layer': layer, 'net': net, 'wanted_mm': round(target, 2), 'narrow_mm2': [round(before, 1), round(narrow_area(piece, target / FACTOR), 1)], 'added_mm2': round(piece.area - shape.area, 1)})
 
@@ -149,6 +152,11 @@ if '--verify' in args:   # the board that was written is read again: every widen
     for key in written:
         if key not in again or abs(again[key].area - new_shape[key].area) > 0.05 or again[key].symmetric_difference(new_shape[key]).area > 0.05: failures += 1; print('verify FAILED', key[1])
     if len(again) != len({(entry[1], entry[2]) for entry in zone_outlines}): failures += 1; print('verify FAILED: number of pours')
+    keys = sorted(again); original = {(entry[1], entry[2]): entry[3] for entry in zone_outlines}
+    for i, first in enumerate(keys):   # no two pours of a layer overlap more than they did (the check of KiCad: zones of one priority must not intersect)
+        for second in keys[i + 1:]:
+            if first[1] != second[1] or not (first in written or second in written) or not again[first].intersects(again[second]): continue
+            if again[first].intersection(again[second]).area > original[first].intersection(original[second]).area + 0.01: failures += 1; print('verify FAILED: pours overlap on', first[1])
 widened = [row for row in rows if row['added_mm2'] > 0 and (row['pour'], row['layer']) in written]
 print('grow pours: pours of trunk nets %d; widened %d; copper narrower than planned %.0f -> %.0f mm2; copper added %.0f mm2; outlines not written %d; verify failures %d'
       % (len(rows), len(widened), sum(row['narrow_mm2'][0] for row in rows), sum(row['narrow_mm2'][1] if (row['pour'], row['layer']) in written or row['added_mm2'] == 0 else row['narrow_mm2'][0] for row in rows),
