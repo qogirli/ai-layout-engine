@@ -772,8 +772,10 @@ def pour_pieces(net, layer, shape, zone_clearance=0.0, zone_min_width=0.25):
 
 
 transaction += 1   # the items of the board belong to step 0: from here on they may be taken out
+CLEAR_EVERY_POUR = (os.environ.get('RESCUE_CLEAR_POURS') or '') == 'all'   # also the pours that are whole: foreign copper inside a trunk narrows it (current density)
 for net, zone_name, layer, shape, zone_clearance, zone_min_width in zone_outlines:
-    if net not in open_nets or len(components(net)) < 2: continue
+    if only_nets and net not in only_nets: continue
+    if not CLEAR_EVERY_POUR and (net not in open_nets or len(components(net)) < 2): continue
     reach_of = lambda it: max(clearance_of(net, it.net), zone_clearance) + 0.02
     def foreign(index, reach):
         it = items[index]

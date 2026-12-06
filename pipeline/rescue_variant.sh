@@ -2,7 +2,9 @@
 # Completion step on a board that route_variant.sh already routed (rule C14): join what the autorouter left open (rescue_router.py: grid router with rip-up),
 # fill the pours again with the project rules and check; several rounds, because the refill cuts the pours around the new copper and may open a pour
 # connection again, and a pour that was cut by a ripped track comes back.
-# usage: rescue_variant.sh DATA_DIR RESULT_FOLDER [rounds] [rule preset]
+# usage: rescue_variant.sh DATA_DIR RESULT_FOLDER [rounds] [rule preset] [option]
+#   option         "clearall": foreign tracks / vias are taken out of every trunk pour, not only of the pours that are cut in two (RESCUE_CLEAR_POURS=all);
+#                  the results then go to <RESULT_FOLDER>_rescue_clearall
 #   RESULT_FOLDER  name under results/stage4 (e.g. variant_10_2_r1); its *_routed.kicad_pcb is the start
 #   rule preset    name in rules/route_presets.json of the data repository: the rule switches of the routing run that made the board (CLASS_WIDTHS, CLASS_VIAS,
 #                  CLEARANCES, BASE_CLEARANCE_MM as JSON values), so that the rules next to the board are written again exactly as they were, plus what the
@@ -12,7 +14,8 @@
 # Only counts are printed (Action logs of a public repository are public); the details go into files inside DATA_DIR.
 set -u
 pipeline_dir=$(cd "$(dirname "$0")" && pwd)
-data=$(cd "$1" && pwd); folder=$2; rounds=${3:-4}; preset=${4:-}
+data=$(cd "$1" && pwd); folder=$2; rounds=${3:-4}; preset=${4:-}; option=${5:-}
+if [ "$option" = clearall ]; then export RESCUE_CLEAR_POURS=all RESCUE_OUT_SUFFIX=${RESCUE_OUT_SUFFIX:-_rescue_clearall}; fi
 PY=${PY:-python3}; export KICAD_PYTHON=${KICAD_PYTHON:-$PY} PYTHONUTF8=1 PYTHONUNBUFFERED=1
 src=$data/results/stage4/$folder; suffix=${RESCUE_OUT_SUFFIX:-_rescue}; out=$data/results/stage4/$folder$suffix; status=$out/status.txt
 progress_path=results/stage4/$folder$suffix; variant=$folder
