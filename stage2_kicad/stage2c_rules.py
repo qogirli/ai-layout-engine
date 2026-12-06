@@ -40,7 +40,11 @@ CLASSES = {
 CLASS_WIDTH_OVERRIDES = json.loads(os.environ.get('CLASS_WIDTHS') or '{}')
 for _name, _width in CLASS_WIDTH_OVERRIDES.items():
     if _name in CLASSES: CLASSES[_name] = (float(_width),) + CLASSES[_name][1:]
-BASE_CLEARANCE = 0.2
+# CLASS_VIAS (env, JSON {class: [pad diameter, drill] mm}) and BASE_CLEARANCE_MM (env): the rules are not fixed (qogir 12-06: the track width, via size and clearance may
+# be relaxed where the board is too crowded to route, "not too extreme"): a via of 0.5 / 0.25 mm and 0.15 mm clearance are ordinary 4-layer fab rules
+for _name, _via in json.loads(os.environ.get('CLASS_VIAS') or '{}').items():
+    if _name in CLASSES: CLASSES[_name] = CLASSES[_name][:1] + (float(_via[0]), float(_via[1]))
+BASE_CLEARANCE = float(os.environ.get('BASE_CLEARANCE_MM') or 0.2)
 FIXED_MEMBERS = {
     'Mains': ['AC_L', '$2N4377', 'AC_N', 'PL', 'PN', 'PL1', 'HEAT_L', 'HEAT_N'],
     'ProtectiveEarth': ['PE'], 'DirectCurrentBus': ['VBUS1', 'U', 'V', 'W', '$2N4276', '$2N4299'], 'PGND': ['PGND'],
@@ -80,6 +84,13 @@ for other in CLASSES:
     if other not in ('IsolatedSecondary', 'ProtectiveEarth', 'IsolationBridge'):
         pair('IsolatedSecondary', other, 6.0)       # Clearance_Reinforced_Isolation
 
+# CLEARANCES (env, JSON {"A|B": mm}): another value for a pair of classes in the matrix; "A|*" = class A against every other class that already has a row with it
+# (12-06: the safety distances of the stage-1 rule set may be relaxed a little to get the board routed; every relaxed value is listed in the report)
+for _key, _value in json.loads(os.environ.get('CLEARANCES') or '{}').items():
+    _a, _b = _key.split('|')
+    for _pair in list(matrix):
+        if (_b == '*' and _a in _pair and 'IsolatedSecondary' not in _pair) or _pair == tuple(sorted((_a, _b))): matrix[_pair] = float(_value)   # the 6 mm reinforced isolation stays
+
 # Bus divider midpoint (12-06, route runs B / A2 / B2 on 10:3 / 8:3 / 10:2). R97 / R98 are 1206 parts whose two pads are VBUS1 and $2N4299, both in the
 # DirectCurrentBus class (rule 2.5 mm between potentials), but their pads are only 1.75 mm apart: the router saw each pad inside the clearance zone of the other
 # and left a door of 0.16 mm (pad 2.96 mm - 2.5 mm - 0.3 mm half track) to get out. 0 of 16 pads of R97 / R98 on four boards had a track, a via or a pour, while
@@ -102,6 +113,10 @@ for index, (name, (width, via, drill)) in enumerate(CLASSES.items()):
                 priority=(2147483647 if name == 'Default' else index))
     classes.append(item)
 template['net_settings']['classes'] = classes
+_rules = template['board']['design_settings']['rules']   # the checker minimums follow the smallest class values (relaxed widths / vias are not errors by themselves)
+_rules['min_track_width'] = min(_rules['min_track_width'], min(c[0] for c in CLASSES.values()))
+_rules['min_via_diameter'] = min(_rules['min_via_diameter'], min(c[1] for c in CLASSES.values()))
+_rules['min_through_hole_diameter'] = min(_rules['min_through_hole_diameter'], min(c[2] for c in CLASSES.values()))
 template['net_settings']['netclass_assignments'] = {}
 template['net_settings']['netclass_patterns'] = [{'netclass': name, 'pattern': net} for name, nets in members.items() for net in nets]
 project_path.write_text(json.dumps(template, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')

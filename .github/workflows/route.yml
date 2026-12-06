@@ -33,6 +33,15 @@ on:
       class_widths:
         description: 各类线宽（mm）的改写，JSON 对象，例如 {"Default":0.2,"LowVoltageSignal":0.2}；空 = 用 stage2c_rules.py 里的默认值。线宽下限见规则 R4（默认类 0.2 mm）
         default: ""
+      class_vias:
+        description: 各类过孔（焊盘直径, 孔径 mm）的改写，JSON 对象，例如 {"Default":[0.5,0.25]}；空 = 默认值
+        default: ""
+      clearances:
+        description: 类和类之间间距矩阵的改写（mm），JSON 对象，键 "A|B" 或 "A|*"，例如 {"Mains|*":2.5,"DirectCurrentBus|LowVoltageSignal":2.0}；空 = 默认矩阵
+        default: ""
+      base_clearance:
+        description: 其余网络之间的基本间距（mm），空 = 0.2
+        default: ""
 
 permissions:
   contents: read
@@ -72,6 +81,9 @@ jobs:
           POUR_KEEPOUT_INSET_MM: ${{ inputs.pour_inset }}
           POUR_HALO: ${{ inputs.pour_halo }}
           CLASS_WIDTHS: ${{ inputs.class_widths }}
+          CLASS_VIAS: ${{ inputs.class_vias }}
+          CLEARANCES: ${{ inputs.clearances }}
+          BASE_CLEARANCE_MM: ${{ inputs.base_clearance }}
         run: bash engine/pipeline/route_variant.sh data "${{ matrix.variant }}" "${{ inputs.passes1 }}" "${{ inputs.passes2 }}"
       - name: 结果推回私有仓库
         if: always()
