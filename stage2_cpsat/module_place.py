@@ -821,6 +821,8 @@ while QUEUE:
     if not feasibility_only: m.minimize(sum(terms))
     elif soft_violations: m.minimize(KEEPOUT_PENALTY * sum(v for _, _, v in soft_violations))   # feasibility run: fewest given-up corridors
     main_seconds = SECONDS * max(1.0, len(refs) / 30)
+    # floorplan key time_factor {zone: factor}: a zone that gains from a longer solve (12-06: Z5 with the neighbours' free space, objective 7.1 M at 176 s, 2.8 M at 528 s)
+    main_seconds *= max([FLOORPLAN.get('time_factor', {}).get(g.split('#')[0], 1) for g in group])
     # the retry of a zone that already failed once: no long attempt with the full objective first (it did not find a solution the first time),
     # the objective-free solve gets the time, then the solution is improved from there
     hard_zone = any(g.split('#')[0] in RESCUE_FIRST_ZONES for g in group)   # floorplan key rescue_first_zones: zones known to have no solution in a plain long solve
