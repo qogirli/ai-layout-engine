@@ -34,12 +34,18 @@ for switch in "${switches[@]}"; do
         edge_off) export DEBUG_OFF=${DEBUG_OFF:+$DEBUG_OFF,}edge ;;
         no_constraints) export NO_CONSTRAINTS=1 ;;                    # no pair / connector-edge table
         preload)                                                      # the real neighbours: every part the failed run placed outside this zone stays where it was (barrier parts included)
-            [ -f "$src/plan23_sequential.json" ] || { echo "missing plan23_sequential.json"; exit 1; }
-            export PRELOAD_PLACED=$src/plan23_sequential.json; only_zones=$zone ;;
+            # a full run deletes and rewrites plan23_sequential.json in the variant folder (a resume removes it in its first minute), so the failed run 9
+            # placement is kept in results/diagnose/partial_placements/<tag>_plan23_sequential.json; that copy is preferred
+            preload_file=$data/results/diagnose/partial_placements/${tag}_plan23_sequential.json
+            [ -f "$preload_file" ] || preload_file=$src/plan23_sequential.json
+            [ -f "$preload_file" ] || { echo "missing plan23_sequential.json"; exit 1; }
+            export PRELOAD_PLACED=$preload_file; only_zones=$zone ;;
         first_*)                                                      # first_T2: solve_first, T2 alone before the rest of the zone
             extra_patch=$($PY -c "import json,sys; d=json.loads(sys.argv[1]); d.setdefault('solve_first', {}).setdefault(sys.argv[2], []).append(sys.argv[3]); print(json.dumps(d))" "$extra_patch" "$zone" "${switch#first_}") ;;
         borrow)                                                       # the zone may also use free space of the touching high-voltage zones Z3 / Z4
             extra_patch=$($PY -c "import json,sys; d=json.loads(sys.argv[1]); d['borrow']={sys.argv[2]: ['Z3_Rectifier_Bus','Z4_IPM_Motor']}; print(json.dumps(d))" "$extra_patch" "$zone") ;;
+        rescue_first)                                                 # the zone is hard: a 10 s try, then the objective-free rescue solve, then the improvement (as rescue_first_zones in the floorplan)
+            extra_patch=$($PY -c "import json,sys; d=json.loads(sys.argv[1]); d['rescue_first_zones']=[sys.argv[2]]; print(json.dumps(d))" "$extra_patch" "$zone") ;;
         real) feasibility=0 ;;                                        # the real objective and the rescue / retry logic of the full placement, not only the first solution
         plan_keys)                                                    # the zone settings of the CURRENT base floorplan in the data repo (inset_off_zones, rescue_first_zones, solve_first, borrow)
             extra_patch=$($PY -c "import json,sys; d=json.loads(sys.argv[1]); b=json.load(open(sys.argv[2])); d.update({k: b[k] for k in ('inset_off_zones','rescue_first_zones','solve_first','borrow') if k in b}); print(json.dumps(d))" "$extra_patch" "$data/stage2_cpsat/plan22_floorplan.json") ;;
