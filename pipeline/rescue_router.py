@@ -6,8 +6,9 @@ components of every net that has open connections in the DRC file and joins the 
 the signal layers, vias) that keeps the clearance matrix to every foreign item. Every found path is checked again on the true shapes before it is written.
 
 Attempts per joint, in this order:
-  1. class width with the strict distances, then the plain matrix, in which every cell closer than the strict distance has a price (so the path keeps the
-     strict distance wherever there is room). Strict: a net of the Default class is treated like a low-voltage signal against mains and bus copper (the
+  1. class width with the strict distances, then a middle level (the strict distance cut down to MID_DISTANCE: where the full distance to mains / bus
+     copper does not fit, the path still must not squeeze through at the rule minimum), then the plain matrix. In the two weaker levels every cell closer
+     than the strict distance has a price, and a higher one closer than the middle distance (so the path keeps as much distance as there is room for). Strict: a net of the Default class is treated like a low-voltage signal against mains and bus copper (the
      rule set inherited from Altium does not ask for that); the pairs of RESCUE_PREFERRED keep their preferred distance (a rule that was relaxed for a
      pinch point). Always, strict or not: protective earth keeps the mains-to-low-voltage distance from every net of the primary side, also from the
      Default class (the low-voltage side of this board is not isolated from the mains);
@@ -47,6 +48,7 @@ NEVER_RIPPED = HIGH_VOLTAGE | {'ShuntKelvin'}                   # the tracks of 
 WIDTH_FLOOR = float(os.environ.get('RESCUE_WIDTH_FLOOR') or 0.15)
 SHORT_WIDTH_FLOOR = float(os.environ.get('RESCUE_SHORT_WIDTH_FLOOR') or 0.127); SHORT_STRETCH = float(os.environ.get('RESCUE_SHORT_STRETCH') or 3.0)
 CLEARANCE_FLOOR = float(os.environ.get('RESCUE_CLEARANCE_FLOOR') or 0.127)
+MID_DISTANCE = float(os.environ.get('RESCUE_MID_DISTANCE') or 1.0)   # where the strict distance to mains / bus copper does not fit, a Default-class net still keeps this much if it can
 HIGH_VOLTAGE_WIDTH_FLOOR = 0.4; POWER_WIDTH_FLOOR = 0.25
 POUR_BRIDGE_WIDTHS = [3.0, 2.0, 1.6, 1.2, 1.0, 0.8, 0.6]   # a joint between two pours of a net carries their current: wide first, never the thin signal widths
 POUR_SOLID = 0.8           # a joint ends on pour copper that is at least this wide (a sliver between two clearance areas carries nothing)
@@ -134,10 +136,12 @@ def clearance_of(net_a, net_b, strict=False):
     value = pair_clearance.get(tuple(sorted((a, b))), base_clearance)
     if (a == 'ProtectiveEarth' and b not in EARTH_EXEMPT) or (b == 'ProtectiveEarth' and a not in EARTH_EXEMPT):   # always: earth against the primary side is a safety distance
         value = max(value, pair_clearance.get(('LowVoltageSignal', 'Mains'), value))
-    if strict:
-        if a == 'Default' and b in STRICT_AGAINST: value = max(value, pair_clearance.get(tuple(sorted(('LowVoltageSignal', b))), value))
-        if b == 'Default' and a in STRICT_AGAINST: value = max(value, pair_clearance.get(tuple(sorted(('LowVoltageSignal', a))), value))
-        value = max(value, PREFERRED.get(tuple(sorted((a, b))), value))
+    if strict:   # True: the strict distance; 'mid': at least MID_DISTANCE of it (the floor kept where the strict distance does not fit)
+        wanted = value
+        if a == 'Default' and b in STRICT_AGAINST: wanted = max(wanted, pair_clearance.get(tuple(sorted(('LowVoltageSignal', b))), wanted))
+        if b == 'Default' and a in STRICT_AGAINST: wanted = max(wanted, pair_clearance.get(tuple(sorted(('LowVoltageSignal', a))), wanted))
+        wanted = max(wanted, PREFERRED.get(tuple(sorted((a, b))), wanted))
+        value = wanted if strict is True else max(value, min(wanted, MID_DISTANCE))
     return value
 
 
@@ -469,7 +473,7 @@ def exact_conflicts(net, steps, width, via_diameter, relax, strict, cluster=0):
     return fixed, soft
 
 
-def search(window, width, relax, use_vias, rip, extra, prefer=None, cluster=0):
+def search(window, width, relax, use_vias, rip, extra, prefer=(), cluster=0):
     """A* from the copper of the first component to the copper of the second; returns ('ok', steps) or (reason, None); a step is ('seg', layer, (x1, y1), (x2, y2))
     or ('via', (x, y)); 'extra' is added to every distance asked (the grid distances are a little optimistic: the exact check decides)"""
     net, g, W, H, x0, y0 = window.net, window.g, window.W, window.H, window.x0, window.y0
@@ -485,8 +489,9 @@ def search(window, width, relax, use_vias, rip, extra, prefer=None, cluster=0):
             free = ~window.hard(layer, width / 2 + extra, relax); band = window.soft(layer, width / 2 + extra, relax)
             if rip: costly[k] = band
             else: free &= ~band
-            if window.edge_floor < EDGE_CLEARANCE: costly[k] |= window.edge_band(width / 2 + extra)
-            if prefer is not None: costly[k] |= prefer.hard(layer, width / 2 + extra, relax) | prefer.soft(layer, width / 2 + extra, relax)   # closer than the strict distance: at a price
+            if window.edge_floor < EDGE_CLEARANCE: costly[k] = np.maximum(costly[k], window.edge_band(width / 2 + extra).astype(np.uint8))
+            for wanted, level in prefer:   # closer than a distance that is wanted but not required: at a price, the closer band at a higher one
+                costly[k] = np.maximum(costly[k], (wanted.hard(layer, width / 2 + extra, relax) | wanted.soft(layer, width / 2 + extra, relax)).astype(np.uint8) * level)
             close_border(free)   # closed border: no bounds checks in the loop
             blocked[k] = ~free; source[k] = window.source[layer] & free; target[k] = window.target[layer] & free
         elif use_vias:   # a plane layer: only reached through a via, never walked on
@@ -499,8 +504,8 @@ def search(window, width, relax, use_vias, rip, extra, prefer=None, cluster=0):
             if rip: via_costly |= band
             else: via_free &= ~band
         if window.edge_floor < EDGE_CLEARANCE: via_costly |= window.edge_band(via_diameter / 2 + extra)
-        if prefer is not None:
-            for layer in COPPER: via_costly |= prefer.hard(layer, via_diameter / 2 + extra, relax) | prefer.soft(layer, via_diameter / 2 + extra, relax)
+        for wanted, level in prefer:
+            for layer in COPPER: via_costly |= wanted.hard(layer, via_diameter / 2 + extra, relax) | wanted.soft(layer, via_diameter / 2 + extra, relax)
         close_border(via_free)
         for k, layer in enumerate(layers):
             if layer not in track_layers: source[k] &= via_free; target[k] &= via_free
@@ -523,7 +528,7 @@ def search(window, width, relax, use_vias, rip, extra, prefer=None, cluster=0):
         rim = s.copy()
         if walk[k]: rim[1:-1, 1:-1] &= ~(s[1:-1, 1:-1] & s[:-2, 1:-1] & s[2:, 1:-1] & s[1:-1, :-2] & s[1:-1, 2:])
         for y, x in zip(*(a.tolist() for a in np.nonzero(rim))):
-            index = k * size + y * W + x; first_cost = RIP_PENALTY if costly_flat[index] else 0; dist[index] = first_cost
+            index = k * size + y * W + x; first_cost = RIP_PENALTY * costly_flat[index]; dist[index] = first_cost
             heapq.heappush(heap, (first_cost + remaining(x, y), first_cost, index))
     moves = [(-1, 10, 0, 0), (1, 10, 0, 0), (-W, 10, 0, 0), (W, 10, 0, 0), (-W - 1, 14, -1, -W), (-W + 1, 14, 1, -W), (W - 1, 14, -1, W), (W + 1, 14, 1, W)]
     via_cost = int(round(10 * (ARRAY_COST_MM if cluster else VIA_COST_MM) / g)); via_rip_cost = 8 * RIP_PENALTY; goal = -1; expanded = 0
@@ -539,7 +544,7 @@ def search(window, width, relax, use_vias, rip, extra, prefer=None, cluster=0):
                 other = index + offset
                 if blocked_flat[other]: continue
                 if side_x and (blocked_flat[index + side_x] or blocked_flat[index + side_y]): continue   # no cutting of corners
-                nd = d + cost + (RIP_PENALTY if costly_flat[other] else 0)
+                nd = d + cost + RIP_PENALTY * costly_flat[other]
                 if nd < dist[other]:
                     dist[other] = nd; parent[other] = index
                     oy, ox = divmod(other - k * size, W)
@@ -552,7 +557,7 @@ def search(window, width, relax, use_vias, rip, extra, prefer=None, cluster=0):
                 if walk[k2]:
                     if blocked_flat[other]: continue
                 elif not target_flat[other]: continue
-                nd = d + step + (RIP_PENALTY if costly_flat[other] else 0)
+                nd = d + step + RIP_PENALTY * costly_flat[other]
                 if nd < dist[other]:
                     dist[other] = nd; parent[other] = index
                     heapq.heappush(heap, (nd + remaining(x, y), nd, other))
@@ -603,7 +608,7 @@ def attempts_for(cls, class_w, pour_to_pour, depth, net=None):
     """(width, base clearance relaxation, strict distances, vias, rip-up) in the order they are tried"""
     high = cls in HIGH_VOLTAGE; may_rip = depth < MAX_DEPTH
     floor = min(class_w, HIGH_VOLTAGE_WIDTH_FLOOR if high else POWER_WIDTH_FLOOR if cls in POWER_CLASSES else WIDTH_FLOOR)   # a class may be narrower than the floor of its group
-    modes = (True, False) if cls in STRICT_CLASSES else (False,)
+    modes = (True, 'mid', False) if cls in STRICT_CLASSES else (False,)
     if pour_to_pour:
         widest = trunk_rule[net][0] if net in trunk_rule else POUR_BRIDGE_WIDTHS[0]; neck = trunk_rule[net][1] if net in trunk_rule else 1.2
         widths = sorted({w for w in POUR_BRIDGE_WIDTHS + list(trunk_rule.get(net, ())[:2]) if class_w - 1e-9 <= w <= widest + 1e-9}, reverse=True) or [class_w]
@@ -668,15 +673,17 @@ def try_joint(net, part_a, part_b, shape_a, shape_b, depth, record):
             window = window_for(g, strict, margin)
             if window.too_big and g < 0.1: window = window_for(0.1, strict, margin)
             if window.too_big: reasons.append('window too big'); continue
-            prefer = window_for(window.g, True, margin) if cls in STRICT_CLASSES and not strict else None
-            if prefer is not None and prefer.too_big: prefer = None
+            prefer = []
+            if cls in STRICT_CLASSES and strict is not True:
+                prefer = [(window_for(window.g, True, margin), 1)] + ([(window_for(window.g, 'mid', margin), 6)] if not strict else [])
+                prefer = [(wanted, level) for wanted, level in prefer if not wanted.too_big]
             for extra in (0.25 * window.g, 0.6 * window.g, window.g):
                 status, steps = search(window, width, relax, use_vias, rip, extra, prefer, cluster)
                 if status != 'ok': reasons.append(status + (' (rip-up)' if rip else '')); break
                 if width < WIDTH_FLOOR - 1e-9 and sum(math.dist(s[2], s[3]) for s in steps if s[0] == 'seg') > SHORT_STRETCH: reasons.append('thin track too long'); break
                 fixed, soft = exact_conflicts(net, steps, width, via_diameter, relax, strict, cluster)
                 if fixed or (soft and not rip): reasons.append('exact check failed'); continue
-                closer = exact_conflicts(net, steps, width, via_diameter, relax, True, cluster) if cls in STRICT_CLASSES and not strict else (0, set())
+                closer = exact_conflicts(net, steps, width, via_diameter, relax, True, cluster) if cls in STRICT_CLASSES and strict is not True else (0, set())
                 mark = len(journal); ripped_nets = collections.Counter(items[i].net for i in soft)
                 before = {other: len(components(other)) for other in ripped_nets}
                 for i in soft: remove_item(i)
