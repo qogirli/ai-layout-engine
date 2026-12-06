@@ -133,6 +133,16 @@ if os.environ.get('NET_CLASSES'):
         for _other, _value in _derived.get('clearances', {}).items():
             if _derived['name'] in derived_parent and _other in CLASSES: pair(_derived['name'], _other, float(_value))
 
+# CLEARANCE_FLOORS (env, JSON {"A|B": mm}; 12-06, the branches of the high-voltage nets that stayed open once every net had its voltage class): the value a pair of
+# classes has so far (and every pair of classes derived from the two) becomes its PREFERRED distance, the floor is what the checker asks for from now on. The
+# completion router keeps the preferred distance wherever there is a way and goes down to the floor only at a pinch point (its report lists every such joint).
+# A pair that is at or below the floor already keeps its value. Not for an autorouter run: Freerouting knows one value per pair and would use the floor everywhere.
+preferred = {}
+for _key, _floor in json.loads(os.environ.get('CLEARANCE_FLOORS') or '{}').items():
+    _wanted = tuple(sorted(_key.split('|')))
+    for _pair, _value in list(matrix.items()):
+        if tuple(sorted(derived_parent.get(c, c) for c in _pair)) == _wanted and _value > float(_floor): preferred[_pair] = _value; matrix[_pair] = float(_floor)
+
 # Bus divider midpoint (12-06, route runs B / A2 / B2 on 10:3 / 8:3 / 10:2). R97 / R98 are 1206 parts whose two pads are VBUS1 and $2N4299, both in the
 # DirectCurrentBus class (rule 2.5 mm between potentials), but their pads are only 1.75 mm apart: the router saw each pad inside the clearance zone of the other
 # and left a door of 0.16 mm (pad 2.96 mm - 2.5 mm - 0.3 mm half track) to get out. 0 of 16 pads of R97 / R98 on four boards had a track, a via or a pour, while
@@ -213,6 +223,6 @@ board_path.with_suffix('.kicad_dru').write_text('\n'.join(lines) + '\n', encodin
 # ---- matrix for the DSN patch
 board_path.with_suffix('.clearance_matrix.json').write_text(json.dumps(
     {'base_clearance_mm': BASE_CLEARANCE, 'pairs': [[a, b, v] for (a, b), v in sorted(matrix.items())], 'split_classes': SPLIT_CLASSES,
-     'edge_clearance_mm': EDGE_CLEARANCES, 'class_parent': derived_parent, 'inner_layer_classes': inner_layer_classes,
+     'edge_clearance_mm': EDGE_CLEARANCES, 'preferred': [[a, b, v] for (a, b), v in sorted(preferred.items())], 'class_parent': derived_parent, 'inner_layer_classes': inner_layer_classes,
      'inner_plane': {'layer': INNER_PLANE_LAYER, 'clearance_mm': inner_plane_mm, 'classes': inner_plane_classes}}, indent=1), encoding='utf-8')
 print('classes', {name: len(nets) for name, nets in members.items()}, 'matrix pairs', len(matrix))

@@ -50,6 +50,7 @@ SHORT_WIDTH_FLOOR = float(os.environ.get('RESCUE_SHORT_WIDTH_FLOOR') or 0.127); 
 CLEARANCE_FLOOR = float(os.environ.get('RESCUE_CLEARANCE_FLOOR') or 0.127)
 MID_DISTANCE = float(os.environ.get('RESCUE_MID_DISTANCE') or 1.0)   # where the strict distance to mains / bus copper does not fit, a Default-class net still keeps this much if it can
 HIGH_VOLTAGE_WIDTH_FLOOR = 0.4; POWER_WIDTH_FLOOR = 0.25
+RIPPABLE_NODE_WIDTH = float(os.environ.get('RESCUE_RIPPABLE_NODE_WIDTH') or 0.3)   # a class derived from a high-voltage class with tracks this thin may be ripped
 POUR_BRIDGE_WIDTHS = [3.0, 2.0, 1.6, 1.2, 1.0, 0.8, 0.6]   # a joint between two pours of a net carries their current: wide first, never the thin signal widths
 POUR_SOLID = 0.8           # a joint ends on pour copper that is at least this wide (a sliver between two clearance areas carries nothing)
 EDGE_CLEARANCE = 0.5       # copper to the board edge where there is room; the floor is the value of the project rules (a pinch point may use it, at a price per cell)
@@ -112,6 +113,7 @@ net_class = {p['pattern']: p['netclass'] for p in pro['net_settings'].get('netcl
 matrix_json = json.load(open(matrix_path, encoding='utf-8'))
 base_clearance = float(matrix_json.get('base_clearance_mm', 0.2))
 pair_clearance = {tuple(sorted((a, b))): float(v) for a, b, v in matrix_json['pairs']}
+for a, b, v in matrix_json.get('preferred', []): PREFERRED.setdefault(tuple(sorted((a, b))), float(v))   # pairs whose rule value is a floor (stage2c_rules.py, CLEARANCE_FLOORS)
 for split in matrix_json.get('split_classes', []):   # a split class keeps the values of its parent against every other class and has its own value against the parent
     parent_class, name = split['parent'], split['name']
     for net in split['nets']: net_class[net] = name
@@ -120,12 +122,17 @@ for split in matrix_json.get('split_classes', []):   # a split class keeps the v
             other = b if a == parent_class else a
             if other != parent_class: pair_clearance[tuple(sorted((name, other)))] = v
     pair_clearance[tuple(sorted((name, parent_class)))] = float(split['to_parent_mm'])
+    for (a, b), v in list(PREFERRED.items()):
+        if parent_class in (a, b) and a != b: PREFERRED.setdefault(tuple(sorted((name, b if a == parent_class else a))), v)
     class_width.setdefault(name, float(split.get('track_width_mm', class_width.get(parent_class, 0.25))))
     class_via.setdefault(name, class_via.get(parent_class, (1.0, 0.5)))
 for name, parent_class in matrix_json.get('class_parent', {}).items():   # a derived class (stage2c_rules.py, NET_CLASSES) belongs to the groups of its parent
     for group in (STRICT_AGAINST, STRICT_CLASSES, NEVER_RIPPED, POWER_CLASSES):
-        if parent_class in group: group.add(name)
+        # the thin node tracks of a divider / snubber chain may be ripped and laid again like a signal (12-06: such a track shut the only way of a bus branch);
+        # the wide tracks of the mains and bus classes stay where they are
+        if parent_class in group and not (group is NEVER_RIPPED and class_width.get(name, 9.0) <= RIPPABLE_NODE_WIDTH + 1e-9): group.add(name)
     if parent_class in HIGH_VOLTAGE and name not in matrix_json.get('inner_layer_classes', []): HIGH_VOLTAGE.add(name)   # outer layers only, like the parent
+STRICT_CLASSES |= {name for names in PREFERRED for name in names}   # a class with a preferred distance: its joints try that distance first, then the middle level, then the rule value
 largest_clearance = max(list(pair_clearance.values()) + list(PREFERRED.values()) + [base_clearance])
 project_edge = float(pro.get('board', {}).get('design_settings', {}).get('rules', {}).get('min_copper_edge_clearance') or EDGE_CLEARANCE)
 class_edge = matrix_json.get('edge_clearance_mm', {})   # a class with its own edge rule in the rule file (stage2c_rules.py, EDGE_CLEARANCES)
@@ -146,7 +153,7 @@ def clearance_of(net_a, net_b, strict=False):
     a, b = class_of(net_a), class_of(net_b)
     value = pair_clearance.get(tuple(sorted((a, b))), base_clearance)
     if (a == 'ProtectiveEarth' and b not in EARTH_EXEMPT) or (b == 'ProtectiveEarth' and a not in EARTH_EXEMPT):   # always: earth against the primary side is a safety distance
-        value = max(value, pair_clearance.get(('LowVoltageSignal', 'Mains'), value))
+        value = max(value, PREFERRED.get(('LowVoltageSignal', 'Mains'), pair_clearance.get(('LowVoltageSignal', 'Mains'), value)))
     if strict:   # True: the strict distance; 'mid': at least MID_DISTANCE of it (the floor kept where the strict distance does not fit)
         wanted = value
         if a == 'Default' and b in STRICT_AGAINST: wanted = max(wanted, pair_clearance.get(tuple(sorted(('LowVoltageSignal', b))), wanted))

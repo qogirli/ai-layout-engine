@@ -3,6 +3,7 @@
 # fill the pours again with the project rules and check; several rounds, because the refill cuts the pours around the new copper and may open a pour
 # connection again, and a pour that was cut by a ripped track comes back.
 # usage: rescue_variant.sh DATA_DIR RESULT_FOLDER [rounds] [rule preset] [option]
+#   option         "suffix=_x": the results go to <RESULT_FOLDER>_x (default suffix _rescue)
 #   option         "clearall": foreign tracks / vias are taken out of every trunk pour, not only of the pours that are cut in two (RESCUE_CLEAR_POURS=all);
 #                  the results then go to <RESULT_FOLDER>_rescue_clearall
 #   RESULT_FOLDER  name under results/stage4 (e.g. variant_10_2_r1); its *_routed.kicad_pcb is the start
@@ -16,6 +17,7 @@ set -u
 pipeline_dir=$(cd "$(dirname "$0")" && pwd)
 data=$(cd "$1" && pwd); folder=$2; rounds=${3:-4}; preset=${4:-}; option=${5:-}
 if [ "$option" = clearall ]; then export RESCUE_CLEAR_POURS=all RESCUE_OUT_SUFFIX=${RESCUE_OUT_SUFFIX:-_rescue_clearall}; fi
+case "$option" in suffix=*) export RESCUE_OUT_SUFFIX=${option#suffix=};; esac   # option "suffix=_x": the results go to <RESULT_FOLDER>_x
 PY=${PY:-python3}; export KICAD_PYTHON=${KICAD_PYTHON:-$PY} PYTHONUTF8=1 PYTHONUNBUFFERED=1
 src=$data/results/stage4/$folder; suffix=${RESCUE_OUT_SUFFIX:-_rescue}; out=$data/results/stage4/$folder$suffix; status=$out/status.txt
 progress_path=results/stage4/$folder$suffix; variant=$folder
@@ -27,9 +29,12 @@ if [ -n "$preset" ]; then
     apply_preset "$preset" || { note "rule preset not found"; exit 0; }
     note "rule preset applied"
 fi
-board=$(ls "$src"/*_routed.kicad_pcb 2>/dev/null | head -1)
+# the start: the routed board of a routing folder, or the completed board of an earlier completion folder (a second completion with another rule set goes on
+# from what the first one made; with 0 rounds only the checks and the corridor report are run again)
+board=$(ls "$src"/*_routed.kicad_pcb 2>/dev/null | head -1); name=$(basename "${board:-x}" _routed.kicad_pcb)
+if [ -z "$board" ]; then board=$(ls "$src"/*_rescued.kicad_pcb 2>/dev/null | head -1); name=$(basename "${board:-x}" _rescued.kicad_pcb); fi
 [ -n "$board" ] || { note "no routed board in the folder"; exit 0; }
-name=$(basename "$board" _routed.kicad_pcb); mkdir -p logs
+mkdir -p logs
 sidecars() { for s in kicad_pro kicad_dru clearance_matrix.json; do cp "stage2_kicad/$1.$s" "stage2_kicad/$2.$s"; done; }
 refill() { kicad-cli pcb drc --severity-all --refill-zones --save-board --format json -o "logs/drc_$1.json" "stage2_kicad/$1.kicad_pcb" > "$out/refill.log" 2>&1; }
 open_count() { $PY -c "import json, sys; print(len(json.load(open(sys.argv[1], encoding='utf-8')).get('unconnected_items', [])))" "logs/drc_$1.json" 2>/dev/null || echo "?"; }
@@ -59,7 +64,7 @@ for round in $(seq 1 "$rounds"); do
     grep -Eq 'joints needed [0-9]+, made 0 .*repairs kept 0 .*pours cleared 0 .*loose pieces removed or cut back 0;' "$out/rescue_round$round.log" && break   # nothing changed: another round finds the same
 done
 cp "stage2_kicad/$current.kicad_pcb" "$out/${name}_rescued.kicad_pcb"; cp "logs/drc_$current.json" "$out/drc_${name}_rescued.json"
-for s in kicad_pro kicad_dru; do cp "stage2_kicad/$current.$s" "$out/${name}_rescued.$s"; done
+for s in kicad_pro kicad_dru clearance_matrix.json; do cp "stage2_kicad/$current.$s" "$out/${name}_rescued.$s"; done
 
 # the same checks as after the routing: detour / vias (C12, C13), foreign copper in the pours, power integrity on the rule-aware fill, pictures
 $PY stage3_pi/check_routing.py "stage2_kicad/$current.kicad_pcb" "$out/check_routing.json" > "$out/check_routing.txt" 2>&1
@@ -69,6 +74,11 @@ note "$(head -1 "$out/pour_crossings.txt" 2>/dev/null)"
 $PY "$pipeline_dir/layout_audit.py" "stage2_kicad/$current.kicad_pcb" "$out/layout_audit" --trunks rules/power_trunks.json > "$out/layout_audit.log" 2>&1
 note "$(grep '^layout audit:' "$out/layout_audit.log" | tail -1)"
 note "pad pairs closer than their rule (placement): $(pad_pair_count "$current")"
+# what is still open: for every open joint the way with the fewest blocked cells and what shuts it (counts into the notes, places into corridors.txt)
+if [ "$(open_count "$current")" != 0 ]; then
+    $PY "$pipeline_dir/corridor_report.py" "stage2_kicad/$current.kicad_pcb" "$out/corridors.txt" --drc "logs/drc_$current.json" > "$out/corridors.log" 2>&1
+    note "$(grep '^corridor report:' "$out/corridors.log" | tail -1)"
+fi
 $PY stage3_pi/dc_pi_sim.py "stage2_kicad/$current.kicad_pcb" "$out/pi_dru" > "$out/pi_dru.log" 2>&1
 render_board "stage2_kicad/$current.kicad_pcb" filled
 note "checks, power-integrity simulation and pictures done"
