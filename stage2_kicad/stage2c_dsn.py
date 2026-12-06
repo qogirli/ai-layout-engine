@@ -58,7 +58,13 @@ wiring = text.index('\n  (wiring')
 network_end = text.rindex(')', 0, wiring)
 text = text[:network_end] + '\n'.join(rules) + '\n  ' + text[network_end:]
 # rule R2 (engineering rule, 12-05): mains, bus and PE copper only on the outer layers. The cp14 routing test let Freerouting lay 7 mm of PN on
-# In2 (and short it to a via): the class may only use F.Cu / B.Cu -- Specctra (circuit (use_layer ...)); check_routing.py reports any violation
+# In2 (and short it to a via): the class may only use the outer layers -- Specctra (circuit (use_layer ...)); check_routing.py reports any violation.
+# BUG fixed 12-06: the layer names in use_layer must be the DSN's own layer names. The exporter writes the user names of the board ("Top Layer",
+# "Bottom Layer"), not F.Cu / B.Cu; with F.Cu B.Cu Freerouting found no allowed layer for these classes and laid NO track at all on the 15 mains / bus / PE
+# nets (about 40 unrouted branch connections per board, "R2 ok" was true only because there was nothing to check).
+layer_names = re.findall(r'\(layer\s+("[^"]+"|[^\s()]+)\s*\(type\s', text[:text.index('(boundary')])
+if len(layer_names) < 2: raise ValueError('cannot read the layer names of the DSN')
+OUTER_LAYERS = f'{layer_names[0]} {layer_names[-1]}'   # first and last copper layer of the stack
 OUTER_ONLY = [c for c in os.environ.get('OUTER_ONLY_CLASSES', 'Mains,ProtectiveEarth,DirectCurrentBus').split(',') if c]
 def matching_paren(s, start):
     depth = 0
@@ -77,9 +83,9 @@ for name in OUTER_ONLY:
     if '(use_layer' in block: continue
     circuit = block.find('(circuit')
     if circuit < 0:
-        head_end = block.index('(', 1); new_block = block[:head_end] + '(circuit (use_layer F.Cu B.Cu))\n      ' + block[head_end:]
+        head_end = block.index('(', 1); new_block = block[:head_end] + f'(circuit (use_layer {OUTER_LAYERS}))\n      ' + block[head_end:]
     else:
-        new_block = block[:circuit + len('(circuit')] + '\n        (use_layer F.Cu B.Cu)' + block[circuit + len('(circuit'):]
+        new_block = block[:circuit + len('(circuit')] + f'\n        (use_layer {OUTER_LAYERS})' + block[circuit + len('(circuit'):]
     text = text[:match.start()] + new_block + text[block_end + 1:]; restricted.append(name)
 # Board-edge clearance (12-06): Freerouting keeps its copper only 0.40-0.44 mm from the board outline, the board rule is 0.5 mm (the 10:3 board had 7
 # copper_edge_clearance errors along the bottom edge) and the router has no edge-clearance setting of its own. So it gets the outline moved inwards by
@@ -103,4 +109,4 @@ if boundary_match:
     except Exception as error:   # no shapely, odd outline: keep the exported one
         edge_note = f'not done: {error}'
 dsn_path.write_text(text, encoding='utf-8')
-print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', restricted, '| isolation rule pseudo nets:', iso_nc_pins, '| router outline shrink:', edge_note)
+print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', OUTER_LAYERS, restricted, '| isolation rule pseudo nets:', iso_nc_pins, '| router outline shrink:', edge_note)
