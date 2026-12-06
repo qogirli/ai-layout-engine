@@ -27,14 +27,6 @@ board_drc() {   # board name suffix [refill]
     drc_summary "logs/drc_$2.json" | tee -a "$out/drc_summary.txt"; cp "logs/drc_$2.json" "$out/"
 }
 
-render_board() {   # board prefix: copper of the outer layers and of the inner planes as PNG (KiCad SVG export, cairosvg)
-    local board=$1 prefix=$2 spec
-    for spec in "top:F.Cu,Edge.Cuts" "bottom:B.Cu,Edge.Cuts" "inner:In1.Cu,In2.Cu,Edge.Cuts"; do
-        kicad-cli pcb export svg --layers "${spec#*:}" --mode-single --exclude-drawing-sheet --page-size-mode 2 -o "$out/${prefix}_${spec%%:*}.svg" "$board" > /dev/null 2>&1
-    done
-    $PY stage2_kicad/svg_to_png.py 2600 "$out/${prefix}"_*.svg > /dev/null 2>&1 && rm -f "$out/${prefix}"_*.svg
-}
-
 # 1. the placement board, then the pours and via arrays of the full-board trunk run
 if [ -f "$src/prebuilt.kicad_pcb" ]; then
     cp "$src/prebuilt.kicad_pcb" "stage2_kicad/cand_$name.kicad_pcb"

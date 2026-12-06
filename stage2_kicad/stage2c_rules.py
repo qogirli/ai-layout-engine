@@ -90,6 +90,7 @@ for _key, _value in json.loads(os.environ.get('CLEARANCES') or '{}').items():
     _a, _b = _key.split('|')
     for _pair in list(matrix):
         if (_b == '*' and _a in _pair and 'IsolatedSecondary' not in _pair) or _pair == tuple(sorted((_a, _b))): matrix[_pair] = float(_value)   # the 6 mm reinforced isolation stays
+    if _b != '*' and tuple(sorted((_a, _b))) not in matrix and _a in CLASSES and _b in CLASSES: pair(_a, _b, float(_value))   # a pair the stage-1 rule set has no row for
 
 # Bus divider midpoint (12-06, route runs B / A2 / B2 on 10:3 / 8:3 / 10:2). R97 / R98 are 1206 parts whose two pads are VBUS1 and $2N4299, both in the
 # DirectCurrentBus class (rule 2.5 mm between potentials), but their pads are only 1.75 mm apart: the router saw each pad inside the clearance zone of the other
@@ -147,9 +148,15 @@ for ref, pitch in OWN_PAD_PITCH_MM.items():
 # (rules P22, heatsink_blocks.json low_profile_under); the placer already keeps tall parts out from under it
 lines.append('(rule "raised heatsink HS1"\n  (constraint courtyard_clearance)\n  (severity ignore)\n'
              '  (condition "A.Reference == \'HS1\' || B.Reference == \'HS1\'"))')
+# EDGE_CLEARANCES (env, JSON {class: mm}): copper of a class may come closer to the board edge than the board value (12-06, completion step: the protective-earth
+# branch has to pass a connector that sits at the edge; earth copper near the edge is no hazard, the planes and the live copper keep the board value)
+EDGE_CLEARANCES = {name: float(value) for name, value in json.loads(os.environ.get('EDGE_CLEARANCES') or '{}').items() if name in CLASSES}
+for name, value in EDGE_CLEARANCES.items():
+    lines.append(f'(rule "edge clearance {name}"\n  (constraint edge_clearance (min {value}mm))\n  (condition "A.NetClass == \'{name}\'"))')
 board_path.with_suffix('.kicad_dru').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 # ---- matrix for the DSN patch
 board_path.with_suffix('.clearance_matrix.json').write_text(json.dumps(
-    {'base_clearance_mm': BASE_CLEARANCE, 'pairs': [[a, b, v] for (a, b), v in sorted(matrix.items())], 'split_classes': SPLIT_CLASSES}, indent=1), encoding='utf-8')
+    {'base_clearance_mm': BASE_CLEARANCE, 'pairs': [[a, b, v] for (a, b), v in sorted(matrix.items())], 'split_classes': SPLIT_CLASSES,
+     'edge_clearance_mm': EDGE_CLEARANCES}, indent=1), encoding='utf-8')
 print('classes', {name: len(nets) for name, nets in members.items()}, 'matrix pairs', len(matrix))

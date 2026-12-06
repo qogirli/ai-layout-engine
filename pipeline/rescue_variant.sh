@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Completion step on a board that route_variant.sh already routed (rule C14): join what the autorouter left open (rescue_router.py: grid router with rip-up),
+# fill the pours again with the project rules and check; several rounds, because the refill cuts the pours around the new copper and may open a pour
+# connection again, and a pour that was cut by a ripped track comes back.
+# usage: rescue_variant.sh DATA_DIR RESULT_FOLDER [rounds] [rule preset]
+#   RESULT_FOLDER  name under results/stage4 (e.g. variant_10_2_r1); its *_routed.kicad_pcb is the start
+#   rule preset    name in rules/route_presets.json of the data repository: the rule switches of the routing run that made the board (CLASS_WIDTHS, CLASS_VIAS,
+#                  CLEARANCES, BASE_CLEARANCE_MM as JSON values), so that the rules next to the board are written again exactly as they were, plus what the
+#                  completion step changes on purpose (pairs the rule set had no row for, EDGE_CLEARANCES, RESCUE_PREFERRED); without it the environment
+#                  is used as it is
+# env: RESCUE_OUT_SUFFIX (default _rescue): results go to results/stage4/<RESULT_FOLDER><suffix>
+# Only counts are printed (Action logs of a public repository are public); the details go into files inside DATA_DIR.
+set -u
+pipeline_dir=$(cd "$(dirname "$0")" && pwd)
+data=$(cd "$1" && pwd); folder=$2; rounds=${3:-4}; preset=${4:-}
+PY=${PY:-python3}; export KICAD_PYTHON=${KICAD_PYTHON:-$PY} PYTHONUTF8=1 PYTHONUNBUFFERED=1
+src=$data/results/stage4/$folder; suffix=${RESCUE_OUT_SUFFIX:-_rescue}; out=$data/results/stage4/$folder$suffix; status=$out/status.txt
+progress_path=results/stage4/$folder$suffix; variant=$folder
+rm -rf "$out"; mkdir -p "$out"
+note() { echo "$1 $(date -u +%FT%TZ)" | tee -a "$status"; publish_progress "$1"; }
+source "$pipeline_dir/common.sh"
+cd "$data"
+if [ -n "$preset" ]; then
+    eval "$($PY -c "
+import json, shlex, sys
+preset = json.load(open('rules/route_presets.json', encoding='utf-8'))[sys.argv[1]]
+names = {'class_widths': 'CLASS_WIDTHS', 'class_vias': 'CLASS_VIAS', 'clearances': 'CLEARANCES', 'base_clearance': 'BASE_CLEARANCE_MM', 'edge_clearances': 'EDGE_CLEARANCES',
+         'rescue_preferred': 'RESCUE_PREFERRED'}
+for key, name in names.items():
+    if key in preset: print('export %s=%s' % (name, shlex.quote(preset[key] if isinstance(preset[key], str) else json.dumps(preset[key]))))
+" "$preset")" || { note "rule preset not found"; exit 0; }
+    note "rule preset applied"
+fi
+board=$(ls "$src"/*_routed.kicad_pcb 2>/dev/null | head -1)
+[ -n "$board" ] || { note "no routed board in the folder"; exit 0; }
+name=$(basename "$board" _routed.kicad_pcb); mkdir -p logs
+sidecars() { for s in kicad_pro kicad_dru clearance_matrix.json; do cp "stage2_kicad/$1.$s" "stage2_kicad/$2.$s"; done; }
+refill() { kicad-cli pcb drc --severity-all --refill-zones --save-board --format json -o "logs/drc_$1.json" "stage2_kicad/$1.kicad_pcb" > "$out/refill.log" 2>&1; }
+open_count() { $PY -c "import json, sys; print(len(json.load(open(sys.argv[1], encoding='utf-8')).get('unconnected_items', [])))" "logs/drc_$1.json" 2>/dev/null || echo "?"; }
+
+current=${name}_rescue0
+cp "$board" "stage2_kicad/$current.kicad_pcb"
+$KICAD_PYTHON stage2_kicad/stage2c_rules.py "stage2_kicad/$current.kicad_pcb" > "$out/rules.log" 2>&1
+refill "$current"
+echo "== before the completion step" >> "$out/drc_summary.txt"; drc_summary "logs/drc_$current.json" | tee -a "$out/drc_summary.txt"
+note "start: $(open_count "$current") open connections"
+for round in $(seq 1 "$rounds"); do
+    next=${name}_rescue$round
+    $PY "$pipeline_dir/rescue_router.py" "stage2_kicad/$current.kicad_pcb" "stage2_kicad/$next.kicad_pcb" --drc "logs/drc_$current.json" \
+        --report "$out/rescue_round$round.json" --debug "$out/debug_round$round" > "$out/rescue_round$round.log" 2>&1
+    [ -f "stage2_kicad/$next.kicad_pcb" ] || { note "completion round $round wrote no board (see rescue_round$round.log)"; break; }
+    sidecars "$current" "$next"; refill "$next"
+    echo "== after completion round $round" >> "$out/drc_summary.txt"; drc_summary "logs/drc_$next.json" | tee -a "$out/drc_summary.txt"
+    before=$(open_count "$current"); after=$(open_count "$next")
+    note "round $round: $(grep '^rescue: joints' "$out/rescue_round$round.log" | tail -1); DRC open connections $before -> $after"
+    current=$next
+    [ "$after" = 0 ] && break
+    grep -q 'joints needed [0-9]*, made 0 ' "$out/rescue_round$round.log" && break
+done
+cp "stage2_kicad/$current.kicad_pcb" "$out/${name}_rescued.kicad_pcb"; cp "logs/drc_$current.json" "$out/drc_${name}_rescued.json"
+for s in kicad_pro kicad_dru; do cp "stage2_kicad/$current.$s" "$out/${name}_rescued.$s"; done
+
+# the same checks as after the routing: detour / vias (C12, C13), foreign copper in the pours, power integrity on the rule-aware fill, pictures
+$PY stage3_pi/check_routing.py "stage2_kicad/$current.kicad_pcb" "$out/check_routing.json" > "$out/check_routing.txt" 2>&1
+$PY "$pipeline_dir/pour_crossings.py" "stage2_kicad/$current.kicad_pcb" "$out/pour_crossings.txt" > /dev/null 2>&1
+note "$(head -1 "$out/pour_crossings.txt" 2>/dev/null)"
+$PY stage3_pi/dc_pi_sim.py "stage2_kicad/$current.kicad_pcb" "$out/pi_dru" > "$out/pi_dru.log" 2>&1
+render_board "stage2_kicad/$current.kicad_pcb" filled
+note "checks, power-integrity simulation and pictures done"
