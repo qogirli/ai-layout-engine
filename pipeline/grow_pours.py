@@ -13,6 +13,9 @@ every pour of a net of the trunk rules, widest nets first:
     without the holes and the keepout areas; the copper of the own net is no obstacle;
   - slivers are dropped, the outline as it was always stays, and what is not connected to it is dropped; a hole in the result (growth around an island of
     another net) is opened by a narrow slot to the outside, so that the zone keeps one simple outline.
+  - last, the outline gives way where it lies closer to a pad, track or via of another net than the preferred distance of the two classes (with a rule value
+    that is only the floor of such a pair the filler would fill up to the floor); not where that would cut the pour in two or take it off one of its own
+    pads or vias.
 The pours grown first are obstacles for the later ones. The filler of KiCad then fills the new outlines with the project rules; nothing here can make a
 clearance error, the check after the refill says whether everything is still connected.
 """
@@ -63,6 +66,26 @@ def narrow_area(shape, width):
     return max(0.0, shape.area - opening(shape, width).intersection(shape).area)
 
 
+def trim(index, piece):
+    """the outline gives way where it lies closer to copper of another net than the preferred distance of the two classes (the filler would fill up to the
+    rule value, which is the floor for such a pair); not where that would cut the pour in two or take it off one of its own pads or vias"""
+    net, zone_name, layer, shape, zone_clearance, zone_min_width = zone_outlines[index]; count = 0
+    own = [items[other] for other in nearby(piece) if items[other].alive and items[other].net == net and layer in items[other].layers and items[other].kind in ('pad', 'via') and items[other].geom.intersects(piece)]
+    for other in nearby(piece.buffer(largest_clearance + zone_clearance)):
+        it = items[other]
+        if not it.alive or layer not in it.layers or it.kind in ('zone', 'keepout') or not it.net or it.net == net: continue
+        need = max(clearance_of(net, it.net, True), zone_clearance); rule = max(clearance_of(net, it.net), zone_clearance)
+        if need <= rule + 1e-6 or it.geom.distance(piece) >= need - 0.02: continue
+        left = piece.difference(it.geom.buffer(need + MARGIN, 8)); parts = polygons(left)
+        if not parts: continue
+        best = max(parts, key=lambda p: p.area)
+        if best.interiors or best.area < 0.97 * left.area: continue
+        if any(pad.geom.intersection(best).area < 0.6 * pad.geom.intersection(piece).area for pad in own): continue
+        piece = best; count += 1
+    return piece, count
+
+
+trimmed = 0
 shapes = {index: entry[3] for index, entry in enumerate(zone_outlines)}   # the outlines as they stand now (grown ones replace the old)
 order = sorted((index for index, entry in enumerate(zone_outlines) if entry[0] in wanted_width), key=lambda index: (-wanted_width[zone_outlines[index][0]], zone_outlines[index][1]))
 rows = []; new_shape = {}
@@ -71,7 +94,10 @@ for index in order:
     target = wanted_width[net]; before = narrow_area(shape, target / FACTOR)
     own = [items[other] for other in nearby(shape) if items[other].alive and items[other].net == net and layer in items[other].layers and items[other].kind in ('pad', 'via') and items[other].geom.intersects(shape)]
     if sum(1 for it in own if it.kind == 'pad') <= 1 and not any(it.kind == 'via' for it in own): before = 0.0   # a cap on one pad carries no current from anywhere to anywhere
-    if before < 0.5 or inside is None: rows.append({'pour': zone_name, 'layer': layer, 'narrow_mm2': [round(before, 1), round(before, 1)], 'added_mm2': 0.0}); continue
+    if before < 0.5 or inside is None:
+        piece, count = trim(index, shape); trimmed += count
+        if count: shapes[index] = piece; new_shape[(zone_name, layer)] = piece
+        rows.append({'pour': zone_name, 'layer': layer, 'narrow_mm2': [round(before, 1), round(before, 1)], 'added_mm2': 0.0, 'trimmed': count}); continue
     reach = target / 2 + largest_clearance + zone_clearance + 1.0; region = shape.buffer(reach, 4)
     cut = []
     for other in nearby(region):
@@ -107,10 +133,11 @@ for index in order:
     pieces = [piece for piece in polygons(grown) if piece.intersects(shape)]
     piece = max(pieces, key=lambda p: p.area).simplify(0.005) if pieces else shape
     why = 'hole left' if piece.interiors else 'not valid' if not piece.is_valid else 'old outline cut' if not piece.buffer(0.01).contains(shape) else 'no room' if piece.area < shape.area + 0.5 else ''
-    if why:   # nothing gained or not one simple outline: as it was
-        rows.append({'pour': zone_name, 'layer': layer, 'narrow_mm2': [round(before, 1), round(before, 1)], 'added_mm2': 0.0, 'why': why}); continue
+    if why: piece = shape   # nothing gained or not one simple outline: as it was
+    piece, count = trim(index, piece); trimmed += count
+    if why and not count: rows.append({'pour': zone_name, 'layer': layer, 'narrow_mm2': [round(before, 1), round(before, 1)], 'added_mm2': 0.0, 'why': why}); continue
     shapes[index] = piece; new_shape[(zone_name, layer)] = piece
-    rows.append({'pour': zone_name, 'layer': layer, 'net': net, 'wanted_mm': round(target, 2), 'narrow_mm2': [round(before, 1), round(narrow_area(piece, target / FACTOR), 1)], 'added_mm2': round(piece.area - shape.area, 1)})
+    rows.append({'pour': zone_name, 'layer': layer, 'net': net, 'wanted_mm': round(target, 2), 'narrow_mm2': [round(before, 1), round(narrow_area(piece, target / FACTOR), 1)], 'added_mm2': round(max(0.0, piece.area - shape.area), 1), 'trimmed': count, 'why': why})
 
 # ---- the board file: the outline polygon of each widened zone is written again (the filled polygons are made again by the refill)
 text = open(board_path, encoding='utf-8').read()
@@ -159,7 +186,7 @@ if '--verify' in args:   # the board that was written is read again: every widen
             if first[1] != second[1] or not (first in written or second in written) or not again[first].intersects(again[second]): continue
             if again[first].intersection(again[second]).area > original[first].intersection(original[second]).area + 0.01: failures += 1; print('verify FAILED: pours overlap on', first[1])
 widened = [row for row in rows if row['added_mm2'] > 0 and (row['pour'], row['layer']) in written]
-print('grow pours: pours of trunk nets %d; widened %d; copper narrower than planned %.0f -> %.0f mm2; copper added %.0f mm2; outlines not written %d; verify failures %d'
+print('grow pours: pours of trunk nets %d; widened %d; copper narrower than planned %.0f -> %.0f mm2; copper added %.0f mm2; places where an outline gave way to the preferred distance %d; outlines not written %d; verify failures %d'
       % (len(rows), len(widened), sum(row['narrow_mm2'][0] for row in rows), sum(row['narrow_mm2'][1] if (row['pour'], row['layer']) in written or row['added_mm2'] == 0 else row['narrow_mm2'][0] for row in rows),
-         sum(row['added_mm2'] for row in widened), len(new_shape) - len(written), failures))
+         sum(row['added_mm2'] for row in widened), trimmed, len(new_shape) - len(written), failures))
 if report_path: json.dump({'factor': FACTOR, 'pours': rows}, open(report_path, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
