@@ -48,10 +48,12 @@ WIDTH_FLOOR = float(os.environ.get('RESCUE_WIDTH_FLOOR') or 0.15)
 SHORT_WIDTH_FLOOR = float(os.environ.get('RESCUE_SHORT_WIDTH_FLOOR') or 0.127); SHORT_STRETCH = float(os.environ.get('RESCUE_SHORT_STRETCH') or 3.0)
 CLEARANCE_FLOOR = float(os.environ.get('RESCUE_CLEARANCE_FLOOR') or 0.127)
 HIGH_VOLTAGE_WIDTH_FLOOR = 0.4; POWER_WIDTH_FLOOR = 0.25
-POUR_BRIDGE_WIDTHS = [3.0, 2.0, 1.2, 0.8, 0.6]
+POUR_BRIDGE_WIDTHS = [3.0, 2.0, 1.6, 1.2, 1.0, 0.8, 0.6]   # a joint between two pours of a net carries their current: wide first, never the thin signal widths
+POUR_SOLID = 0.8           # a joint ends on pour copper that is at least this wide (a sliver between two clearance areas carries nothing)
 EDGE_CLEARANCE = 0.5       # copper to the board edge where there is room; the floor is the value of the project rules (a pinch point may use it, at a price per cell)
 HOLE_CLEARANCE = 0.25
 VIA_COST_MM = 5.0
+ARRAY_COST_MM = 40.0       # a via array of a trunk costs as much as this detour: a layer change of a power path only when there is no way on the layer
 RIP_PENALTY = 150          # cost of one cell inside the clearance band of a rippable item (a free cell costs 10)
 MAX_DEPTH = int(os.environ.get('RESCUE_MAX_DEPTH') or 2)
 WINDOW_MARGINS = [8.0, 25.0, 400.0]   # around the closest points of the two components; the last one is the whole board (long high-voltage branches)
@@ -69,6 +71,13 @@ board_path, out_path = sys.argv[1], sys.argv[2]
 drc_path = arg('--drc'); pro_path = arg('--pro', board_path.rsplit('.', 1)[0] + '.kicad_pro')
 matrix_path = arg('--matrix', board_path.rsplit('.', 1)[0] + '.clearance_matrix.json'); report_path = arg('--report'); debug_dir = arg('--debug')
 only_nets = set(filter(None, (arg('--nets') or '').split(',')))
+trunks_path = arg('--trunks', os.path.join('rules', 'power_trunks.json'))   # optional: net -> width / neck width of its trunk (the widths tried for a joint between its pours)
+trunk_rule = {}; ARRAY_PITCH, ARRAY_VIA, ARRAY_DRILL = 1.3, 0.8, 0.4   # the via array of a power path that changes the layer (never a single via)
+if os.path.exists(trunks_path):
+    trunk_file = json.load(open(trunks_path, encoding='utf-8')); array_rule = trunk_file.get('via_array') or {}
+    ARRAY_PITCH, ARRAY_VIA, ARRAY_DRILL = float(array_rule.get('pitch_mm', ARRAY_PITCH)), float(array_rule.get('via_mm', ARRAY_VIA)), float(array_rule.get('drill_mm', ARRAY_DRILL))
+    for trunk in trunk_file.get('trunks', []):
+        if trunk.get('net') and trunk.get('width_mm'): trunk_rule[trunk['net']] = (float(trunk['width_mm']), float(trunk.get('neck_width_mm') or trunk['width_mm']), float(trunk.get('amps') or 0))
 started = time.time()
 text = open(board_path, encoding='utf-8').read()
 root = parse(text)
@@ -199,15 +208,17 @@ for vi in find(root, 'via'):
     at = find(vi, 'at')[0]; size = float(find(vi, 'size')[0][1])
     items.append(Item('via', child_text(vi, 'net'), list(COPPER), Point(float(at[1]), float(at[2])).buffer(size / 2, 16), through=True, uuid_text=child_text(vi, 'uuid'),
                       locked=bool(find(vi, 'locked')), ends=((float(at[1]), float(at[2])),), size=size))
-zone_outlines = []   # (net, name, layer, outline polygon) of the pours on the signal layers
+zone_outlines = []   # (net, name, layer, outline polygon, clearance of the zone, minimum width of the zone) of the pours on the signal layers
 for zone in find(root, 'zone'):
     if find(zone, 'keepout'): continue
     net = child_text(zone, 'net'); zone_name = child_text(zone, 'name')
+    zone_clearance = float(child_text(find(zone, 'connect_pads')[0], 'clearance', '0') or 0) if find(zone, 'connect_pads') else 0.0   # the filler keeps the larger of this and the rule
+    zone_min_width = float(child_text(zone, 'min_thickness', '0.25') or 0.25)
     zone_layers = [l for l in (find(zone, 'layers')[0][1:] if find(zone, 'layers') else [child_text(zone, 'layer')]) if l in COPPER and l not in PLANE_LAYERS]
     for polygon in find(zone, 'polygon'):
         shape = Polygon([(float(p[1]), float(p[2])) for p in find(find(polygon, 'pts')[0], 'xy')])
         if not shape.is_valid: shape = shape.buffer(0)
-        if net and not shape.is_empty: zone_outlines += [(net, zone_name, layer, shape) for layer in zone_layers]
+        if net and not shape.is_empty: zone_outlines += [(net, zone_name, layer, shape, zone_clearance, zone_min_width) for layer in zone_layers]
     for fpoly in find(zone, 'filled_polygon'):
         layer = find(fpoly, 'layer')[0][1]
         if layer not in COPPER: continue
@@ -303,6 +314,24 @@ def components(net, anchored_only=True):
     return [part for part in groups.values() if not anchored_only or any(items[i].kind in ('pad', 'zone') for i in part)]
 
 
+solid_cache = {}
+def joint_geoms(component, layer=None, power=False):
+    """the copper of a component a joint may end on: pads, vias, tracks, and of the pours only what is at least POUR_SOLID wide. For a joint between two pours
+    (power=True, it carries the current of the trunk): only the pours, the pads that sit on them and the locked via arrays on them, not a signal via or a thin
+    branch of the net"""
+    out = []; pours = [items[index] for index in component if items[index].kind == 'zone' and items[index].layers[0] not in PLANE_LAYERS] if power else []
+    for index in component:
+        it = items[index]
+        if layer is not None and layer not in it.layers: continue
+        if it.kind == 'zone' and it.layers[0] not in PLANE_LAYERS:
+            if index not in solid_cache: solid_cache[index] = it.geom.buffer(-POUR_SOLID / 2, 8).buffer(POUR_SOLID / 2, 8)
+            if not solid_cache[index].is_empty: out.append(solid_cache[index])
+        elif not power: out.append(it.geom)
+        elif (it.kind == 'pad' or (it.kind == 'via' and it.locked)) and any(pour.layers[0] in it.layers and pour.geom.intersects(it.geom) for pour in pours): out.append(it.geom)
+    if not out and layer is None: out = [items[index].geom for index in component]   # nothing but slivers: better than nothing
+    return out
+
+
 def describe(component):
     pads = sorted(items[i].ref for i in component if items[i].kind == 'pad')
     zones = sorted({items[i].ref for i in component if items[i].kind == 'zone'})
@@ -350,7 +379,7 @@ def inner_cells(mask):
 class Window:
     """the grid of one joint. For every copper layer: the smallest (distance to a foreign item - clearance asked for that item), for the fixed items and for the
     rippable ones, each split into the items that only ask for the base clearance (which may be relaxed) and the rest"""
-    def __init__(self, net, component_a, component_b, shape_a, shape_b, g, strict, margin):
+    def __init__(self, net, component_a, component_b, shape_a, shape_b, g, strict, margin, power=False):
         self.net, self.g, self.strict = net, g, strict; self.edge_floor = edge_floor(class_of(net))
         p, q = nearest_points(shape_a, shape_b)   # the window is laid around the place where the two components are closest
         minx, miny, maxx, maxy = min(p.x, q.x) - margin, min(p.y, q.y) - margin, max(p.x, q.x) + margin, max(p.y, q.y) + margin
@@ -390,8 +419,8 @@ class Window:
         # no via on a surface-mount pad of any net, and not closer than the base clearance to the plated holes of the net itself
         self.no_via = rasterize([it.geom.buffer(0.05) for it in near if it.kind == 'pad' and not it.through], x0, y0, g, W, H)
         self.own_hole_slack = distance_field(rasterize([it.geom for it in near if it.net == net and it.through], x0, y0, g, W, H), g) - base_clearance
-        self.source = {layer: inner_cells(rasterize([items[i].geom for i in component_a if layer in items[i].layers], x0, y0, g, W, H)) for layer in COPPER}
-        self.target = {layer: inner_cells(rasterize([items[i].geom for i in component_b if layer in items[i].layers], x0, y0, g, W, H)) for layer in COPPER}
+        self.source = {layer: inner_cells(rasterize(joint_geoms(component_a, layer, power), x0, y0, g, W, H)) for layer in COPPER}
+        self.target = {layer: inner_cells(rasterize(joint_geoms(component_b, layer, power), x0, y0, g, W, H)) for layer in COPPER}
 
     def hard(self, layer, radius, relax):
         return (self.hard_base[layer] + relax < radius - 1e-4) | (self.hard_other[layer] < radius - 1e-4) | (self.edge - self.edge_floor < radius - 1e-4)
@@ -404,13 +433,27 @@ class Window:
         return (self.soft_base[layer] + relax < radius - 1e-4) | (self.soft_other[layer] < radius - 1e-4)
 
 
-def exact_conflicts(net, steps, width, via_diameter, relax, strict):
+def array_copper(centre, count):
+    """a via array of count x count around a point: (via centres, short tracks that tie the vias together on the two layers the joint uses)"""
+    offsets = [(k - (count - 1) / 2) * ARRAY_PITCH for k in range(count)]
+    points = [(round(centre[0] + dx, 4), round(centre[1] + dy, 4)) for dy in offsets for dx in offsets]
+    if count % 2: ties = [(points[row * count], points[row * count + count - 1]) for row in range(count)] + [(points[count // 2], points[(count - 1) * count + count // 2])]
+    else: ties = [(tuple(centre), point) for point in points]   # no via in the middle: a star from the end of the track
+    return points, ties
+
+
+def step_shapes(step, width, via_diameter, cluster):
+    if step[0] == 'seg': return [(LineString([step[2], step[3]]).buffer(width / 2, 8), {step[1]})]
+    if not cluster: return [(Point(step[1]).buffer(via_diameter / 2, 16), set(COPPER))]
+    points, ties = array_copper(step[1], cluster)
+    return [(Point(point).buffer(ARRAY_VIA / 2, 16), set(COPPER)) for point in points] + [(LineString([a, b]).buffer(ARRAY_VIA / 2, 8), {step[2], step[3]} - set(PLANE_LAYERS)) for a, b in ties]
+
+
+def exact_conflicts(net, steps, width, via_diameter, relax, strict, cluster=0):
     """on the true shapes: (number of fixed things the new copper is too close to, set of rippable items it is too close to)"""
     fixed = 0; soft = set(); floor = edge_floor(class_of(net))
     if outline is not None and floor not in outline_inner: outline_inner[floor] = outline.buffer(-floor + 0.003)
-    for step in steps:
-        if step[0] == 'seg': shape = LineString([step[2], step[3]]).buffer(width / 2, 8); on = {step[1]}
-        else: shape = Point(step[1]).buffer(via_diameter / 2, 16); on = set(COPPER)
+    for shape, on in (pair for step in steps for pair in step_shapes(step, width, via_diameter, cluster)):
         for i in nearby(shape.buffer(largest_clearance + 0.1)):
             it = items[i]
             if it.net == net or not (on & set(it.layers)): continue
@@ -426,11 +469,12 @@ def exact_conflicts(net, steps, width, via_diameter, relax, strict):
     return fixed, soft
 
 
-def search(window, width, relax, use_vias, rip, extra, prefer=None):
+def search(window, width, relax, use_vias, rip, extra, prefer=None, cluster=0):
     """A* from the copper of the first component to the copper of the second; returns ('ok', steps) or (reason, None); a step is ('seg', layer, (x1, y1), (x2, y2))
     or ('via', (x, y)); 'extra' is added to every distance asked (the grid distances are a little optimistic: the exact check decides)"""
     net, g, W, H, x0, y0 = window.net, window.g, window.W, window.H, window.x0, window.y0
     cls = class_of(net); via_diameter = class_via.get(cls, (0.6, 0.3))[0]
+    if cluster: via_diameter = (cluster - 1) * ARRAY_PITCH * math.sqrt(2) + ARRAY_VIA   # the circle around the whole array: every distance is kept from it
     track_layers = [l for l in (OUTER if cls in HIGH_VOLTAGE else COPPER) if l not in PLANE_LAYERS]
     layers = list(COPPER) if use_vias else track_layers
     L = len(layers); size = W * H
@@ -449,7 +493,7 @@ def search(window, width, relax, use_vias, rip, extra, prefer=None):
             source[k] = window.source[layer]; target[k] = window.target[layer]
     via_free = np.zeros((H, W), dtype=bool); via_costly = np.zeros((H, W), dtype=bool)
     if use_vias:
-        via_free = ~window.no_via & (window.own_hole_slack >= via_diameter / 2 + extra)
+        via_free = (~window.no_via if not cluster else distance_field(window.no_via, g) >= via_diameter / 2) & (window.own_hole_slack >= via_diameter / 2 + extra)
         for layer in COPPER:
             via_free &= ~window.hard(layer, via_diameter / 2 + extra, relax); band = window.soft(layer, via_diameter / 2 + extra, relax)
             if rip: via_costly |= band
@@ -482,7 +526,7 @@ def search(window, width, relax, use_vias, rip, extra, prefer=None):
             index = k * size + y * W + x; first_cost = RIP_PENALTY if costly_flat[index] else 0; dist[index] = first_cost
             heapq.heappush(heap, (first_cost + remaining(x, y), first_cost, index))
     moves = [(-1, 10, 0, 0), (1, 10, 0, 0), (-W, 10, 0, 0), (W, 10, 0, 0), (-W - 1, 14, -1, -W), (-W + 1, 14, 1, -W), (W - 1, 14, -1, W), (W + 1, 14, 1, W)]
-    via_cost = int(round(10 * VIA_COST_MM / g)); via_rip_cost = 8 * RIP_PENALTY; goal = -1; expanded = 0
+    via_cost = int(round(10 * (ARRAY_COST_MM if cluster else VIA_COST_MM) / g)); via_rip_cost = 8 * RIP_PENALTY; goal = -1; expanded = 0
     while heap:
         f, d, index = heapq.heappop(heap)
         if d > dist[index]: continue
@@ -535,7 +579,7 @@ def search(window, width, relax, use_vias, rip, extra, prefer=None):
         if node[0] == run[-1][0]: run.append(node)
         else:
             if walk[run[0][0]]: flush(run)
-            steps.append(('via', point(run[-1]))); run = [node]
+            steps.append(('via', point(run[-1]), layers[run[-1][0]], layers[node[0]])); run = [node]
     if walk[run[0][0]]: flush(run)
     if not steps: return 'empty path', None
     return 'ok', steps
@@ -555,35 +599,45 @@ def debug_picture(window, name, width, relax):
         Image.fromarray(picture).save(os.path.join(debug_dir, f'{name}_{layer}.png'))
 
 
-def attempts_for(cls, class_w, pour_to_pour, depth):
+def attempts_for(cls, class_w, pour_to_pour, depth, net=None):
     """(width, base clearance relaxation, strict distances, vias, rip-up) in the order they are tried"""
     high = cls in HIGH_VOLTAGE; may_rip = depth < MAX_DEPTH
     floor = min(class_w, HIGH_VOLTAGE_WIDTH_FLOOR if high else POWER_WIDTH_FLOOR if cls in POWER_CLASSES else WIDTH_FLOOR)   # a class may be narrower than the floor of its group
     modes = (True, False) if cls in STRICT_CLASSES else (False,)
     if pour_to_pour:
-        widths = [w for w in POUR_BRIDGE_WIDTHS if w >= class_w - 1e-9] or [class_w]
-        return [(w, 0.0, strict, False, rip) for strict in modes for w in widths for rip in ((False, True) if may_rip else (False,))]
+        widest = trunk_rule[net][0] if net in trunk_rule else POUR_BRIDGE_WIDTHS[0]; neck = trunk_rule[net][1] if net in trunk_rule else 1.2
+        widths = sorted({w for w in POUR_BRIDGE_WIDTHS + list(trunk_rule.get(net, ())[:2]) if class_w - 1e-9 <= w <= widest + 1e-9}, reverse=True) or [class_w]
+        out = []
+        for group in ([w for w in widths if w >= neck - 1e-9], [w for w in widths if w < neck - 1e-9]):   # at least the neck width first, with an array if it has to be
+            out += [(w, 0.0, strict, False, rip, 0) for strict in modes for w in group for rip in ((False, True) if may_rip else (False,))]
+            out += [(w, 0.0, strict, True, rip, count) for strict in modes for count in (3, 2) for w in group for rip in ((False, True) if may_rip else (False,))]
+        return out
     widths = sorted({round(w, 3) for w in (class_w, class_w * 0.75, class_w * 0.5, 0.2, floor) if floor - 1e-9 <= w <= class_w + 1e-9}, reverse=True)
     if depth > 0:   # a ripped net is laid again: a short list
-        out = [(widths[0], 0.0, strict, not high, False) for strict in modes] + ([(widths[-1], 0.0, False, not high, False)] if len(widths) > 1 else [])
-        return out + ([(widths[0], 0.0, False, not high, True)] if may_rip else [])
+        out = [(widths[0], 0.0, strict, not high, False, 0) for strict in modes] + ([(widths[-1], 0.0, False, not high, False, 0)] if len(widths) > 1 else [])
+        return out + ([(widths[0], 0.0, False, not high, True, 0)] if may_rip else [])
     out = []
     for strict in modes:
-        out += [(w, 0.0, strict, not high, False) for w in widths]
-        if high: out += [(widths[0], 0.0, strict, True, False)] + ([(widths[-1], 0.0, strict, True, False)] if len(widths) > 1 else [])   # a low-current branch may change the layer through a via
+        out += [(w, 0.0, strict, not high, False, 0) for w in widths]
+        if high: out += [(widths[0], 0.0, strict, True, False, 0)] + ([(widths[-1], 0.0, strict, True, False, 0)] if len(widths) > 1 else [])   # a low-current branch may change the layer through a via
     if may_rip:
         for strict in modes:
-            out += [(widths[0], 0.0, strict, not high, True)]
-            if len(widths) > 1: out.append((widths[-1], 0.0, strict, not high, True))
-            if high: out.append((widths[-1], 0.0, strict, True, True))
-    if not high and relax_most > 0: out.append((widths[-1], relax_most, False, True, False))   # below the rule values only when the rip-up found nothing either
+            out += [(widths[0], 0.0, strict, not high, True, 0)]
+            if len(widths) > 1: out.append((widths[-1], 0.0, strict, not high, True, 0))
+            if high: out.append((widths[-1], 0.0, strict, True, True, 0))
+    if not high and relax_most > 0: out.append((widths[-1], relax_most, False, True, False, 0))   # below the rule values only when the rip-up found nothing either
     return out
 
 
-def lay(net, steps, width, via_diameter):
+def lay(net, steps, width, via_diameter, cluster=0):
     for step in steps:
         if step[0] == 'seg': add_item(Item('track', net, [step[1]], LineString([step[2], step[3]]).buffer(width / 2, 8), ends=(step[2], step[3]), width=width))
-        else: add_item(Item('via', net, list(COPPER), Point(step[1]).buffer(via_diameter / 2, 16), through=True, ends=(step[1],), size=via_diameter))
+        elif not cluster: add_item(Item('via', net, list(COPPER), Point(step[1]).buffer(via_diameter / 2, 16), through=True, ends=(step[1],), size=via_diameter))
+        else:   # the vias of an array are locked like those of the trunk router; the hole diameter is kept in "width"
+            points, ties = array_copper(step[1], cluster)
+            for point in points: add_item(Item('via', net, list(COPPER), Point(point).buffer(ARRAY_VIA / 2, 16), through=True, locked=True, ends=(point,), width=ARRAY_DRILL, size=ARRAY_VIA))
+            for layer in sorted({step[2], step[3]} - set(PLANE_LAYERS)):
+                for a, b in ties: add_item(Item('track', net, [layer], LineString([a, b]).buffer(ARRAY_VIA / 2, 8), ends=(a, b), width=ARRAY_VIA))
     rebuild_tree()
 
 
@@ -599,14 +653,14 @@ def try_joint(net, part_a, part_b, shape_a, shape_b, depth, record):
     reasons = []; windows = {}
     def window_for(g, strict, margin):
         key = (g, strict, margin)
-        if key not in windows: windows[key] = Window(net, first, second, shape_first, shape_second, g, strict, margin)
+        if key not in windows: windows[key] = Window(net, first, second, shape_first, shape_second, g, strict, margin, pour_to_pour)
         return windows[key]
-    plan = attempts_for(cls, class_w, pour_to_pour, depth)
-    if depth == 0 and cls not in HIGH_VOLTAGE and cls not in POWER_CLASSES and distance <= SHORT_STRETCH: plan.append((SHORT_WIDTH_FLOOR, relax_most, False, True, False))   # a very short stretch: the thinnest track
+    plan = attempts_for(cls, class_w, pour_to_pour, depth, net)
+    if depth == 0 and not pour_to_pour and cls not in HIGH_VOLTAGE and cls not in POWER_CLASSES and distance <= SHORT_STRETCH: plan.append((SHORT_WIDTH_FLOOR, relax_most, False, True, False, 0))   # a very short stretch: the thinnest track
     widest, narrowest = max(entry[0] for entry in plan), min(entry[0] for entry in plan if entry[0] >= WIDTH_FLOOR - 1e-9)
     for margin in (WINDOW_MARGINS if depth == 0 else WINDOW_MARGINS[:1]):
         if margin == WINDOW_MARGINS[-1] and distance < 15.0 and len(WINDOW_MARGINS) > 2: continue   # the whole board only for a long joint
-        for position, (width, relax, strict, use_vias, rip) in enumerate(plan):
+        for position, (width, relax, strict, use_vias, rip, cluster) in enumerate(plan):
             if time.time() - started > TIME_LIMIT: reasons.append('time limit'); break
             if margin == WINDOW_MARGINS[1] and rip: continue
             if margin == WINDOW_MARGINS[-1] and len(WINDOW_MARGINS) > 2 and (relax or width not in (widest, narrowest)): continue   # whole board: a short list
@@ -617,16 +671,16 @@ def try_joint(net, part_a, part_b, shape_a, shape_b, depth, record):
             prefer = window_for(window.g, True, margin) if cls in STRICT_CLASSES and not strict else None
             if prefer is not None and prefer.too_big: prefer = None
             for extra in (0.25 * window.g, 0.6 * window.g, window.g):
-                status, steps = search(window, width, relax, use_vias, rip, extra, prefer)
+                status, steps = search(window, width, relax, use_vias, rip, extra, prefer, cluster)
                 if status != 'ok': reasons.append(status + (' (rip-up)' if rip else '')); break
                 if width < WIDTH_FLOOR - 1e-9 and sum(math.dist(s[2], s[3]) for s in steps if s[0] == 'seg') > SHORT_STRETCH: reasons.append('thin track too long'); break
-                fixed, soft = exact_conflicts(net, steps, width, via_diameter, relax, strict)
+                fixed, soft = exact_conflicts(net, steps, width, via_diameter, relax, strict, cluster)
                 if fixed or (soft and not rip): reasons.append('exact check failed'); continue
-                closer = exact_conflicts(net, steps, width, via_diameter, relax, True) if cls in STRICT_CLASSES and not strict else (0, set())
+                closer = exact_conflicts(net, steps, width, via_diameter, relax, True, cluster) if cls in STRICT_CLASSES and not strict else (0, set())
                 mark = len(journal); ripped_nets = collections.Counter(items[i].net for i in soft)
                 before = {other: len(components(other)) for other in ripped_nets}
                 for i in soft: remove_item(i)
-                lay(net, steps, width, via_diameter)
+                lay(net, steps, width, via_diameter, cluster)
                 restored = True
                 for other in sorted(ripped_nets):
                     while len(components(other)) > before[other]:
@@ -636,14 +690,16 @@ def try_joint(net, part_a, part_b, shape_a, shape_b, depth, record):
                     undo_to(mark); reasons.append('ripped net could not be joined again'); statistics['rip-ups undone'] += 1
                     break   # a larger margin would find the same path again: next attempt
                 via_count = sum(1 for s in steps if s[0] == 'via')
-                to_edge = min((outline.boundary.distance(LineString([s[2], s[3]])) - width / 2 if s[0] == 'seg' else outline.boundary.distance(Point(s[1])) - via_diameter / 2) for s in steps) if outline is not None else EDGE_CLEARANCE
+                to_edge = min(outline.boundary.distance(shape) for s in steps for shape, on in step_shapes(s, width, via_diameter, cluster)) if outline is not None else EDGE_CLEARANCE
                 if soft: statistics['rip-ups kept'] += 1; statistics['items ripped'] += len(soft)
                 if record is not None:
                     record.update({'width': round(width, 3), 'class_width': class_w, 'clearance_relaxed_by': relax, 'strict_distances': strict, 'vias': via_count,
                                    'length': round(sum(math.dist(s[2], s[3]) for s in steps if s[0] == 'seg'), 1), 'distance': round(distance, 1),
                                    'layers': sorted({s[1] for s in steps if s[0] == 'seg'}), 'from': describe(first), 'to': describe(second),
                                    'start': steps[0][2] if steps[0][0] == 'seg' else steps[0][1], 'ripped': dict(ripped_nets),
-                                   'below_class': bool(width < class_w - 1e-9 or relax > 0 or (via_count and cls in HIGH_VOLTAGE) or to_edge < EDGE_CLEARANCE - 0.003),
+                                   'below_class': bool(width < class_w - 1e-9 or relax > 0 or (via_count and cls in HIGH_VOLTAGE and not cluster) or to_edge < EDGE_CLEARANCE - 0.003
+                                                       or (pour_to_pour and net in trunk_rule and width < trunk_rule[net][1] - 1e-9)),
+                                   'between_pours': pour_to_pour, 'trunk_neck_width': trunk_rule[net][1] if net in trunk_rule else None, 'via_array': cluster,
                                    'to_board_edge': round(to_edge, 2),
                                    'plain_distances': bool(closer[0] or closer[1])})
                 return True
@@ -659,13 +715,16 @@ def candidates_of(net, given_up=None):
     """the pairs of components of a net that could be joined, nearest first: (distance, parts i, parts j, shape i, shape j, key of the pair)"""
     parts = components(net)
     if len(parts) < 2: return []
-    shapes = [unary_union([items[i].geom for i in part]) for part in parts]
+    shapes = [unary_union(joint_geoms(part)) for part in parts]; poured = [has_pour(part) for part in parts]
+    power_shapes = [unary_union(joint_geoms(part, None, True)) if poured[i] else None for i, part in enumerate(parts)]
     keys = [min(part) for part in parts]   # a component is known by its lowest item
     out = []
     for i in range(len(parts)):
         for j in range(i + 1, len(parts)):
             pair = (net, min(keys[i], keys[j]), max(keys[i], keys[j]), len(parts[i]) + len(parts[j]))
-            if given_up is None or pair not in given_up: out.append((shapes[i].distance(shapes[j]), parts[i], parts[j], shapes[i], shapes[j], pair))
+            if given_up is not None and pair in given_up: continue
+            shape_i, shape_j = (power_shapes[i], power_shapes[j]) if poured[i] and poured[j] else (shapes[i], shapes[j])
+            out.append((shape_i.distance(shape_j), parts[i], parts[j], shape_i, shape_j, pair))
     return sorted(out, key=lambda c: c[0])
 
 
@@ -689,52 +748,66 @@ report = {'nets': {}, 'pours': [], 'repairs': [], 'summary': {}}
 # ---- pours of the open nets first: foreign tracks / vias inside the outline of a pour cut it at the refill (a via of a low-voltage net with its clearance
 # halo is enough to sever a trunk). They are taken out, the fill is predicted without them and their nets are joined again; undone when one of them does
 # not get its connections back. The next refill of the real filler decides; the prediction only has to be good enough for the joints of this run.
-def predicted_fill(net, layer, shape):
+def predicted_fill(net, layer, shape, zone_clearance=0.0, zone_min_width=0.25):
     cls = class_of(net); cut = []
-    for index in nearby(shape.buffer(largest_clearance)):
+    for index in nearby(shape.buffer(max(largest_clearance, zone_clearance))):
         it = items[index]
         if not it.alive or it.net == net or layer not in it.layers or it.kind == 'zone': continue
-        cut.append(it.geom.buffer(clearance_of(net, it.net) + 0.02, 8))
-    cut += [hole.buffer(HOLE_CLEARANCE) for hole in holes if hole.distance(shape) < 1.0]
+        cut.append(it.geom.buffer(max(clearance_of(net, it.net), zone_clearance) + 0.02, 8))
+    cut += [hole.buffer(max(HOLE_CLEARANCE, zone_clearance)) for hole in holes if hole.distance(shape) < 1.0]
     fill = shape.difference(unary_union(cut)) if cut else shape
-    if outline is not None: fill = fill.intersection(outline.buffer(-edge_floor(cls)))
-    fill = fill.buffer(-0.13, 8).buffer(0.13, 8)   # the filler drops what is thinner than the minimum width
+    if outline is not None: fill = fill.intersection(outline.buffer(-max(edge_floor(cls), zone_clearance)))
+    fill = fill.buffer(-zone_min_width / 2 - 0.005, 8).buffer(zone_min_width / 2 + 0.005, 8)   # the filler drops what is thinner than the minimum width
     pieces = [piece for piece in ([fill] if fill.geom_type == 'Polygon' else list(getattr(fill, 'geoms', []))) if piece.geom_type == 'Polygon' and piece.area > 0.2]
     own = [items[index] for index in net_items[net] if items[index].alive and items[index].kind != 'zone' and layer in items[index].layers]
     return [piece for piece in pieces if any(piece.intersects(it.geom) for it in own)]   # an island without a pad or via of the net is removed by the filler
 
 
-def pour_pieces(net, layer, shape):
+def pour_pieces(net, layer, shape, zone_clearance=0.0, zone_min_width=0.25):
     """(pieces of the predicted fill, True when every pad / via of the net that touches the outline sits on the same piece)"""
-    pieces = predicted_fill(net, layer, shape)
+    pieces = predicted_fill(net, layer, shape, zone_clearance, zone_min_width)
     anchors = [items[index].geom for index in net_items[net] if items[index].alive and items[index].kind in ('pad', 'via') and layer in items[index].layers and items[index].geom.intersects(shape)]
     hit = {next((k for k, piece in enumerate(pieces) if piece.intersects(anchor)), None) for anchor in anchors}
     return pieces, len(hit) <= 1 and None not in hit
 
 
 transaction += 1   # the items of the board belong to step 0: from here on they may be taken out
-for net, zone_name, layer, shape in zone_outlines:
+for net, zone_name, layer, shape, zone_clearance, zone_min_width in zone_outlines:
     if net not in open_nets or len(components(net)) < 2: continue
+    reach_of = lambda it: max(clearance_of(net, it.net), zone_clearance) + 0.02
     def foreign(index, reach):
         it = items[index]
         return it.alive and it.kind in ('track', 'via') and not it.locked and it.net != net and layer in it.layers and it.geom.distance(shape) < reach(it)
     intruders = [index for index in nearby(shape) if foreign(index, lambda it: 1e-6)]   # inside the outline
-    pieces, whole = pour_pieces(net, layer, shape)
+    pieces, whole = pour_pieces(net, layer, shape, zone_clearance, zone_min_width)
     if not intruders and whole: continue
     transaction += 1; mark = len(journal); before = {}; before_own = len(components(net)); taken = []
     def take_out(index):
         before.setdefault(items[index].net, len(components(items[index].net))); remove_item(index); taken.append(index)
     for index in intruders: take_out(index)
-    rebuild_tree(); pieces, whole = pour_pieces(net, layer, shape)
-    while not whole and len(taken) < len(intruders) + 40:
+    rebuild_tree(); pieces, whole = pour_pieces(net, layer, shape, zone_clearance, zone_min_width)
+    tried = set(); extra = []
+    def put_back(index):
+        journal.remove(('remove', index)); items[index].alive = True; taken.remove(index)
+    while not whole and len(extra) < 40:
         # still in pieces: something next to the outline cuts through with its clearance. Take out the track / via whose clearance area lies closest to the two largest pieces
-        near_by = [index for index in nearby(shape.buffer(largest_clearance)) if foreign(index, lambda it: clearance_of(net, it.net) + 0.02)]
+        near_by = [index for index in nearby(shape.buffer(max(largest_clearance, zone_clearance))) if index not in tried and foreign(index, reach_of)]
         if not near_by or len(pieces) < 2: break
         first, second = sorted(pieces, key=lambda piece: -piece.area)[:2]
         def gap(index):
-            area = items[index].geom.buffer(clearance_of(net, items[index].net) + 0.02, 8)
+            area = items[index].geom.buffer(reach_of(items[index]), 8)
             return (round(area.distance(first) + area.distance(second), 2), -area.intersection(shape).area)
-        take_out(min(near_by, key=gap)); rebuild_tree(); pieces, whole = pour_pieces(net, layer, shape)
+        pick = min(near_by, key=gap); tried.add(pick); extra.append(pick)
+        take_out(pick); rebuild_tree(); pieces, whole = pour_pieces(net, layer, shape, zone_clearance, zone_min_width)
+    if extra and not whole:   # something fixed cuts the pour (a pad, a locked array): what was taken out next to the outline for nothing goes back
+        for pick in extra: put_back(pick)
+        rebuild_tree(); pieces, whole = pour_pieces(net, layer, shape, zone_clearance, zone_min_width)
+    elif extra:               # whole: put back what was not needed for it
+        for pick in reversed(extra[:-1]):
+            put_back(pick); rebuild_tree()
+            if not pour_pieces(net, layer, shape, zone_clearance, zone_min_width)[1]: take_out(pick); rebuild_tree()
+        pieces, whole = pour_pieces(net, layer, shape, zone_clearance, zone_min_width)
+    if not taken: continue   # nothing to take out: the fill of the board file (made by the real filler) stays the truth, the joints below bridge the gap
     for index in list(net_items[net]):
         if items[index].alive and items[index].kind == 'zone' and items[index].ref == zone_name and items[index].layers == [layer]: remove_item(index)
     for piece in pieces: add_item(Item('zone', net, [layer], piece, zone_name))
@@ -812,20 +885,66 @@ for round_number in (1, 2, 3):   # again while joints are made: a joint that fai
         nearest.pop(net, None)
     if not made_this_round or all(len(components(net)) < 2 for net, count in order): break
 
-# loose ends on the nets that were worked on: a track with a free end or a via that joins nothing is taken out (stubs of the rip-ups, leftovers of the autorouter)
-touched = {items[index].net for action, index in journal if action == 'remove'} | {it.net for it in items[:original_count] if it.uuid in dangling}
+# loose ends: (a) copper that hangs on no pad and no pour (the checker counts it as an open connection of its net), (b) a track with a free end, (c) a via that
+# joins nothing or sits on one layer only. On the nets that were worked on, that the checker calls open, or where it found a loose end (stubs of the rip-ups,
+# leftovers of the autorouter). A loose piece is never the only way between two pads, so taking it out opens nothing.
+loose_uuids = set(dangling)
+if drc_path and os.path.exists(drc_path):
+    for violation in json.load(open(drc_path, encoding='utf-8')).get('violations', []):
+        if violation.get('type') == 'via_dangling': loose_uuids |= {entry.get('uuid') for entry in violation.get('items', [])}
+touched = {items[index].net for action, index in journal if action == 'remove'} | {it.net for it in items[:original_count] if it.uuid in loose_uuids} | {net for net in open_nets if net in net_items}
+if only_nets: touched &= only_nets
+def anchored_parts(net):
+    """which pads / pours of a net hang together: a clean-up step must leave this as it is"""
+    return sorted(sorted(i for i in part if items[i].kind in ('pad', 'zone')) for part in components(net))
+
+
 for net in sorted(touched):
-    changed = True
+    for part in components(net, False):
+        if any(items[i].kind in ('pad', 'zone') for i in part): continue
+        for i in part:
+            if items[i].kind in ('track', 'via') and not items[i].locked: remove_item(i); statistics['stubs removed'] += 1
+    reference = anchored_parts(net); changed = True; settled = set()
     while changed:
         changed = False
         ids = [i for i in net_items[net] if items[i].alive]; tree = STRtree([items[i].geom for i in ids])
         for position, i in enumerate(ids):
             it = items[i]
-            if not it.alive or it.locked or it.kind not in ('track', 'via'): continue
+            if i in settled or not it.alive or it.locked or it.kind not in ('track', 'via'): continue
             others = [ids[j] for j in tree.query(it.geom) if j != position and items[ids[j]].alive and set(it.layers) & set(items[ids[j]].layers) and it.geom.intersects(items[ids[j]].geom)]
-            if it.kind == 'via': loose = len(others) < 2
-            else: loose = any(not any(items[o].geom.intersects(Point(end).buffer(0.02)) for o in others) for end in it.ends)
-            if loose: remove_item(i); changed = True; statistics['stubs removed'] += 1
+            held = [True, True]
+            if it.kind == 'via': loose = len({layer for o in others for layer in items[o].layers}) < 2
+            else:
+                held = [False, False]
+                for o in others:
+                    other = items[o]; covers = [other.geom.intersects(Point(end).buffer(0.02)) for end in it.ends]
+                    if all(covers) and other.kind == 'track':   # the round end of a neighbour reaches over the whole of a very short track: it holds only the end nearer to its own axis
+                        axis = LineString(other.ends); held[0 if axis.distance(Point(it.ends[0])) <= axis.distance(Point(it.ends[1])) else 1] = True
+                    else: held = [held[0] or covers[0], held[1] or covers[1]]
+                loose = not all(held)
+            if not loose: continue
+            mark = len(journal); remove_item(i)
+            if anchored_parts(net) == reference: changed = True; statistics['stubs removed'] += 1; continue
+            undo_to(mark); settled.add(i)
+            if it.kind != 'track': continue   # a via that ties two tracks of one layer together stays
+            # the track is needed, but one end is free: something hangs on its body (a branch that ends on it). Cut it back to the outermost thing that hangs on it
+            axis = LineString(it.ends); length = axis.length; marks = []
+            for o in others:
+                other = items[o]
+                inside = [axis.project(Point(end)) for end in (other.ends or ()) if other.kind in ('track', 'via') and it.geom.intersects(Point(end).buffer(0.01))]
+                if not inside:
+                    common = it.geom.intersection(other.geom)
+                    if not common.is_empty: inside = [axis.project(Point(c)) for c in common.convex_hull.exterior.coords] if common.convex_hull.geom_type == 'Polygon' else [axis.project(common.representative_point())]
+                marks += inside
+            if not marks: continue
+            low = 0.0 if held[0] else max(0.0, min(marks)); high = length if held[1] else min(length, max(marks))
+            if high - low < 0.01 or high - low > length - 0.05: continue
+            p, q = axis.interpolate(low), axis.interpolate(high)
+            remove_item(i)
+            settled.add(add_item(Item('track', net, list(it.layers), LineString([(p.x, p.y), (q.x, q.y)]).buffer(it.width / 2, 8), ends=((round(p.x, 4), round(p.y, 4)), (round(q.x, 4), round(q.y, 4))), width=it.width)))
+            if anchored_parts(net) == reference: changed = True; statistics['tracks cut back'] += 1
+            else: undo_to(mark)
+    rebuild_tree()
 open_after = sum(len(components(net)) - 1 for net, count in order)
 
 # ---- write the board: ripped tracks / vias out, new ones in
@@ -841,7 +960,8 @@ for it in items[original_count:]:
     if it.kind == 'track':
         added_text.append(f'\t(segment\n\t\t(start {tidy(it.ends[0][0])} {tidy(it.ends[0][1])})\n\t\t(end {tidy(it.ends[1][0])} {tidy(it.ends[1][1])})\n\t\t(width {tidy(it.width)})\n\t\t(layer "{it.layers[0]}")\n\t\t(net "{it.net}")\n\t\t(uuid "{uuid.uuid4()}")\n\t)')
     elif it.kind == 'via':
-        added_text.append(f'\t(via\n\t\t(at {tidy(it.ends[0][0])} {tidy(it.ends[0][1])})\n\t\t(size {tidy(it.size)})\n\t\t(drill {tidy(class_via.get(class_of(it.net), (0.6, 0.3))[1])})\n\t\t(layers "{COPPER[0]}" "{COPPER[-1]}")\n\t\t(net "{it.net}")\n\t\t(uuid "{uuid.uuid4()}")\n\t)')
+        lock = '\t\t(locked yes)\n' if it.locked else ''
+        added_text.append(f'\t(via\n\t\t(at {tidy(it.ends[0][0])} {tidy(it.ends[0][1])})\n\t\t(size {tidy(it.size)})\n\t\t(drill {tidy(it.width or class_via.get(class_of(it.net), (0.6, 0.3))[1])})\n\t\t(layers "{COPPER[0]}" "{COPPER[-1]}")\n{lock}\t\t(net "{it.net}")\n\t\t(uuid "{uuid.uuid4()}")\n\t)')
 open(out_path, 'w', encoding='utf-8').write(body.rstrip()[:-1].rstrip() + ('\n' + '\n'.join(added_text) if added_text else '') + '\n)\n')
 all_joints = [joint for entry in list(report['nets'].values()) + [step for step in report['repairs'] + report['pours'] if step['kept']] for joint in entry['joints']]
 below_class = sum(1 for joint in all_joints if joint.get('below_class'))
@@ -850,7 +970,7 @@ plain = sum(1 for joint in all_joints if joint.get('plain_distances'))
 report['summary'] = {'nets_with_open_connections': len(open_nets), 'joints_needed': open_before, 'joints_made': joined, 'open_after': open_after, 'failed_attempts': failed,
                      'joined_below_class_values': below_class, 'joined_with_plain_distances': plain, 'already_connected': already, 'zero_length_tracks_removed': len(tiny_segments), **statistics, 'seconds': round(time.time() - started)}
 if report_path: json.dump(report, open(report_path, 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
-print('rescue: joints needed %d, made %d (%d below the class width / base clearance or with a via on a high-voltage branch, %d without the strict distances), still open %d; rip-ups kept %d (items ripped %d), undone %d; repairs kept %d (items taken out %d), undone %d; pours cleared %d (items taken out %d), undone %d; %d s'
+print('rescue: joints needed %d, made %d (%d below the class width / base clearance or with a via on a high-voltage branch, %d without the strict distances), still open %d; rip-ups kept %d (items ripped %d), undone %d; repairs kept %d (items taken out %d), undone %d; pours cleared %d (items taken out %d), undone %d; loose pieces removed or cut back %d; %d s'
       % (open_before, joined, below_class, plain, open_after, statistics['rip-ups kept'], statistics['items ripped'], statistics['rip-ups undone'],
          statistics['repairs kept'], statistics['items removed for repair'], statistics['repairs undone'],
-         statistics['pours cleared'], statistics['items taken out of pours'], statistics['pour clearings undone'], time.time() - started))
+         statistics['pours cleared'], statistics['items taken out of pours'], statistics['pour clearings undone'], statistics['stubs removed'] + statistics['tracks cut back'], time.time() - started))

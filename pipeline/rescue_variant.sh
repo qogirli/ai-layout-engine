@@ -55,7 +55,7 @@ for round in $(seq 1 "$rounds"); do
     note "round $round: $(grep '^rescue: joints' "$out/rescue_round$round.log" | tail -1); DRC open connections $before -> $after"
     current=$next
     [ "$after" = 0 ] && break
-    grep -Eq 'joints needed [0-9]+, made 0 .*repairs kept 0 .*pours cleared 0 ' "$out/rescue_round$round.log" && break   # nothing changed: another round finds the same
+    grep -Eq 'joints needed [0-9]+, made 0 .*repairs kept 0 .*pours cleared 0 .*loose pieces removed or cut back 0;' "$out/rescue_round$round.log" && break   # nothing changed: another round finds the same
 done
 cp "stage2_kicad/$current.kicad_pcb" "$out/${name}_rescued.kicad_pcb"; cp "logs/drc_$current.json" "$out/drc_${name}_rescued.json"
 for s in kicad_pro kicad_dru; do cp "stage2_kicad/$current.$s" "$out/${name}_rescued.$s"; done
