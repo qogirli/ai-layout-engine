@@ -33,8 +33,10 @@ name=$(basename "$board" _routed.kicad_pcb); mkdir -p logs
 sidecars() { for s in kicad_pro kicad_dru clearance_matrix.json; do cp "stage2_kicad/$1.$s" "stage2_kicad/$2.$s"; done; }
 refill() { kicad-cli pcb drc --severity-all --refill-zones --save-board --format json -o "logs/drc_$1.json" "stage2_kicad/$1.kicad_pcb" > "$out/refill.log" 2>&1; }
 open_count() { $PY -c "import json, sys; print(len(json.load(open(sys.argv[1], encoding='utf-8')).get('unconnected_items', [])))" "logs/drc_$1.json" 2>/dev/null || echo "?"; }
-# the errors the completion step repairs itself in the next round: copper too close / shorted, loose track ends and vias
-fixable_count() { $PY -c "import json, sys; print(sum(1 for v in json.load(open(sys.argv[1], encoding='utf-8')).get('violations', []) if v.get('type') in ('clearance', 'shorting_items', 'tracks_crossing', 'hole_clearance', 'track_dangling', 'via_dangling')))" "logs/drc_$1.json" 2>/dev/null || echo "?"; }
+# the errors the completion step repairs itself in the next round: copper too close / shorted, loose track ends and vias. Not counted: an error between two
+# pads (the parts stand too close for the rule: a matter of the placement, no track can repair it; pad_pair_count reports them)
+fixable_count() { $PY -c "import json, sys; pads = lambda v: all('pad' in i.get('description', '').split('[')[0].lower() for i in v.get('items', [])); print(sum(1 for v in json.load(open(sys.argv[1], encoding='utf-8')).get('violations', []) if v.get('type') in ('clearance', 'shorting_items', 'tracks_crossing', 'hole_clearance', 'track_dangling', 'via_dangling') and not pads(v)))" "logs/drc_$1.json" 2>/dev/null || echo "?"; }
+pad_pair_count() { $PY -c "import json, sys; pads = lambda v: all('pad' in i.get('description', '').split('[')[0].lower() for i in v.get('items', [])); print(sum(1 for v in json.load(open(sys.argv[1], encoding='utf-8')).get('violations', []) if v.get('type') in ('clearance', 'hole_clearance') and pads(v)))" "logs/drc_$1.json" 2>/dev/null || echo "?"; }
 
 current=${name}_rescue0
 cp "$board" "stage2_kicad/$current.kicad_pcb"
@@ -63,6 +65,10 @@ for s in kicad_pro kicad_dru; do cp "stage2_kicad/$current.$s" "$out/${name}_res
 $PY stage3_pi/check_routing.py "stage2_kicad/$current.kicad_pcb" "$out/check_routing.json" > "$out/check_routing.txt" 2>&1
 $PY "$pipeline_dir/pour_crossings.py" "stage2_kicad/$current.kicad_pcb" "$out/pour_crossings.txt" > /dev/null 2>&1
 note "$(head -1 "$out/pour_crossings.txt" 2>/dev/null)"
+# the layout rules DRC does not check (pad exits, vias at pads, corners, board edge, necks of the pours): counts into the notes, details beside them
+$PY "$pipeline_dir/layout_audit.py" "stage2_kicad/$current.kicad_pcb" "$out/layout_audit" --trunks rules/power_trunks.json > "$out/layout_audit.log" 2>&1
+note "$(grep '^layout audit:' "$out/layout_audit.log" | tail -1)"
+note "pad pairs closer than their rule (placement): $(pad_pair_count "$current")"
 $PY stage3_pi/dc_pi_sim.py "stage2_kicad/$current.kicad_pcb" "$out/pi_dru" > "$out/pi_dru.log" 2>&1
 render_board "stage2_kicad/$current.kicad_pcb" filled
 note "checks, power-integrity simulation and pictures done"

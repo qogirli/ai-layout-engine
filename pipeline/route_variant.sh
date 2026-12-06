@@ -97,6 +97,10 @@ cp "stage2_kicad/${tname}_routed.kicad_pcb" "stage2_kicad/${tname}_drufill.kicad
 kicad-cli pcb drc --severity-all --refill-zones --save-board --format json -o "logs/drc_${tname}_drufill.json" "stage2_kicad/${tname}_drufill.kicad_pcb" > "$out/drufill.log" 2>&1
 $PY "$pipeline_dir/fill_compare.py" "$out/${tname}_routed_filled.kicad_pcb" "stage2_kicad/${tname}_drufill.kicad_pcb" "$out/fill_compare.txt" > /dev/null 2>&1
 note "$(head -1 "$out/fill_compare.txt" 2>/dev/null)"
+# the layout rules DRC does not check (pad exits, vias at pads, corners, board edge, necks of the pours): counts into the notes, details beside them; on the
+# board with the rule-aware fill, since the necks are measured on the pours as the filler cuts them
+$PY "$pipeline_dir/layout_audit.py" "stage2_kicad/${tname}_drufill.kicad_pcb" "$out/layout_audit" --trunks rules/power_trunks.json > "$out/layout_audit.log" 2>&1
+note "$(grep '^layout audit:' "$out/layout_audit.log" | tail -1)"
 $PY stage3_pi/dc_pi_sim.py "stage2_kicad/${tname}_drufill.kicad_pcb" "$out/pi_dru" > "$out/pi_dru.log" 2>&1
 rm -f "$out/${tname}_routed_filled.kicad_pcb"
 # pictures of the board with the pours as the rule-aware filler cuts them (filled_*.png). 12-06 finding (10:2 run c1): fill_zones.py (python) already reads the

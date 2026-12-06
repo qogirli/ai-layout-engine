@@ -775,11 +775,13 @@ report = {'nets': {}, 'pours': [], 'repairs': [], 'summary': {}}
 # ---- pours of the open nets first: foreign tracks / vias inside the outline of a pour cut it at the refill (a via of a low-voltage net with its clearance
 # halo is enough to sever a trunk). They are taken out, the fill is predicted without them and their nets are joined again; undone when one of them does
 # not get its connections back. The next refill of the real filler decides; the prediction only has to be good enough for the joints of this run.
-def predicted_fill(net, layer, shape, zone_clearance=0.0, zone_min_width=0.25):
+def predicted_fill(net, layer, shape, zone_clearance=0.0, zone_min_width=0.25, ignore=None):
+    """the copper the zone filler leaves of a pour outline; ignore(item) = True leaves an item out (layout_audit.py: the pour as planned, before the routing)"""
     cls = class_of(net); cut = []
     for index in nearby(shape.buffer(max(largest_clearance, zone_clearance))):
         it = items[index]
         if not it.alive or it.net == net or layer not in it.layers or it.kind == 'zone': continue
+        if ignore is not None and ignore(it): continue
         cut.append(it.geom.buffer(max(clearance_of(net, it.net), zone_clearance) + 0.02, 8))
     cut += [hole.buffer(max(HOLE_CLEARANCE, zone_clearance)) for hole in holes if hole.distance(shape) < 1.0]
     fill = shape.difference(unary_union(cut)) if cut else shape
@@ -974,6 +976,108 @@ for net in sorted(touched):
             if anchored_parts(net) == reference: changed = True; statistics['tracks cut back'] += 1
             else: undo_to(mark)
     rebuild_tree()
+
+# ---- tidy: clean-ups on every free track of the board, the autorouter's as well as the new ones (12-06 layout-rule review; RESCUE_TIDY=0 switches it off)
+#   doubled      a segment that lies wholly on another one of its net (the same segment twice, or a short one on a longer one: what the audit calls a track
+#                folded back) goes; so does a segment of no length inside other copper
+#   right angles a corner of 90 degrees between two segments becomes two corners of 45 degrees (a chamfer of up to CHAMFER mm), where the diagonal keeps every
+#                clearance (the usual rule: 45 degree corners, no acid traps); a corner under a pad or a via stays as it is
+#   pad exits    a track that is wider than the surface-mount pad it ends on is narrowed to the pad width inside the pad and for NECK_BEYOND mm outside it (a
+#                track wider than its pad pulls the solder mask off the pad and heats the two pads of a small part unevenly)
+# Per net: when the pads / pours of the net do not hang together exactly as before, the net is done again with a check after every single change.
+TIDY = (os.environ.get('RESCUE_TIDY') or '1') != '0'; CHAMFER = 0.4; NECK_BEYOND = 0.3
+def track_item(net, layer, p, q, width):
+    p, q = (round(p[0], 4), round(p[1], 4)), (round(q[0], 4), round(q[1], 4))
+    return Item('track', net, [layer], LineString([p, q]).buffer(width / 2, 8), ends=(p, q), width=width)
+
+
+def tidy_net(net, careful):
+    counted = collections.Counter(); reference = anchored_parts(net) if careful else None
+    def keep(mark, what):
+        if careful and anchored_parts(net) != reference: undo_to(mark); return False
+        counted[what] += 1; return True
+    def free_tracks(): return [i for i in net_items[net] if items[i].alive and items[i].kind == 'track' and not items[i].locked]
+    # doubled segments
+    ids = [i for i in net_items[net] if items[i].alive]; tree = STRtree([items[i].geom for i in ids])
+    for position, i in enumerate(ids):
+        it = items[i]
+        if not it.alive or it.kind != 'track' or it.locked: continue
+        dot = math.dist(*it.ends) < 0.01
+        for j in tree.query(it.geom):
+            other = items[ids[j]]
+            if j == position or not other.alive or not (set(other.layers) & set(it.layers)): continue
+            if other.kind != 'track' and not dot: continue
+            if other.kind == 'track' and (other.width < it.width - 1e-6 or (math.dist(*other.ends) < 0.01 and not dot)): continue
+            if other.geom.buffer(0.002).contains(it.geom):
+                mark = len(journal); remove_item(i); keep(mark, 'doubled segments removed'); break
+    # right angles
+    anchors = [items[i].geom for i in net_items[net] if items[i].alive and items[i].kind in ('pad', 'via')]
+    anchor_tree = STRtree(anchors) if anchors else None
+    def on_anchor(point): return anchor_tree is not None and any(anchors[j].distance(point) < 0.01 for j in anchor_tree.query(point.buffer(0.02)))
+    own_smd = [items[i] for i in net_items[net] if items[i].alive and items[i].kind == 'pad' and not items[i].through]
+    pad_tree = STRtree([pad.geom for pad in own_smd]) if own_smd else None
+    def in_small_pad(point, layer): return pad_tree is not None and any(layer in own_smd[j].layers and own_smd[j].geom.distance(point) < 0.01 for j in pad_tree.query(point.buffer(0.02)))
+    for sweep in range(3):
+        changed = False; ends_at = collections.defaultdict(list)
+        for index in net_items[net]:
+            it = items[index]
+            if it.alive and it.kind == 'track' and math.dist(*it.ends) >= 0.01:
+                for k in (0, 1): ends_at[(it.layers[0], round(it.ends[k][0], 3), round(it.ends[k][1], 3))].append((index, k))
+        for (layer, x, y), group in ends_at.items():
+            if len(group) != 2: continue
+            (ia, ka), (ib, kb) = group; a, b = items[ia], items[ib]
+            if ia == ib or not (a.alive and b.alive) or a.locked or b.locked or abs(a.width - b.width) > 1e-6: continue
+            corner = a.ends[ka]; far_a, far_b = a.ends[1 - ka], b.ends[1 - kb]
+            if on_anchor(Point(corner)): continue
+            la, lb = math.dist(corner, far_a), math.dist(corner, far_b)
+            ua = ((far_a[0] - corner[0]) / la, (far_a[1] - corner[1]) / la); ub = ((far_b[0] - corner[0]) / lb, (far_b[1] - corner[1]) / lb)
+            if abs(ua[0] * ub[0] + ua[1] * ub[1]) >= 0.02: continue
+            for cut in (min(CHAMFER, la / 2.5, lb / 2.5), min(CHAMFER, la / 2.5, lb / 2.5) / 2):
+                if cut < 0.15: pa = None; break
+                pa = (corner[0] + cut * ua[0], corner[1] + cut * ua[1]); pb = (corner[0] + cut * ub[0], corner[1] + cut * ub[1])
+                if not (in_small_pad(Point(pa), layer) or in_small_pad(Point(pb), layer)): break   # else the diagonal would start inside a pad: a diagonal pad exit
+            else: pa = None
+            if pa is None: continue
+            fixed, soft = exact_conflicts(net, [('seg', layer, pa, pb)], a.width + 0.04, 0.6, 0.0, False)   # a little wider than it is: the diagonal adds copper on the inside
+            if fixed or soft: continue
+            mark = len(journal); remove_item(ia); remove_item(ib)
+            add_item(track_item(net, layer, pa, far_a, a.width)); add_item(track_item(net, layer, pb, far_b, b.width)); add_item(track_item(net, layer, pa, pb, a.width))
+            if keep(mark, 'corners chamfered'): changed = True
+        if not changed: break
+    # pad exits
+    for index in (free_tracks() if own_smd else []):
+        it = items[index]
+        if math.dist(*it.ends) < 0.01: continue
+        for k in (0, 1):
+            end, other = it.ends[k], it.ends[1 - k]; spot = Point(end)
+            pad = next((own_smd[j] for j in pad_tree.query(spot.buffer(0.02)) if set(own_smd[j].layers) & set(it.layers) and own_smd[j].geom.buffer(0.01).contains(spot)), None)
+            if pad is None: continue
+            minx, miny, maxx, maxy = pad.geom.bounds; small = min(maxx - minx, maxy - miny)
+            if it.width <= small + 0.02: continue
+            narrow = max(math.floor(small * 20 + 1e-6) / 20, WIDTH_FLOOR); axis = LineString([end, other]); whole = axis.length
+            reach = whole - axis.difference(pad.geom).length + NECK_BEYOND
+            mark = len(journal); remove_item(index)
+            if reach >= whole - 0.2: add_item(track_item(net, it.layers[0], end, other, narrow))
+            else:
+                middle = axis.interpolate(reach); middle = (middle.x, middle.y)
+                add_item(track_item(net, it.layers[0], end, middle, narrow)); add_item(track_item(net, it.layers[0], middle, other, it.width))
+            keep(mark, 'pad exits narrowed')
+            break
+    return counted
+
+
+if TIDY:
+    rebuild_tree()
+    free_nets = sorted({it.net for it in items if it.alive and it.kind == 'track' and not it.locked and it.net and (not only_nets or it.net in only_nets)})
+    for net in free_nets:
+        mark = len(journal); reference = anchored_parts(net); counted = tidy_net(net, False)
+        if counted and anchored_parts(net) != reference:
+            undo_to(mark); counted = tidy_net(net, True); statistics['tidy: nets done change by change'] += 1
+            if anchored_parts(net) != reference: undo_to(mark); counted = {}; statistics['tidy: nets left as they were'] += 1
+        statistics.update(counted)
+        if counted: rebuild_tree()
+    print('rescue: tidy: doubled segments removed %d, corners chamfered %d, pad exits narrowed %d; nets done change by change %d, left as they were %d'
+          % (statistics['doubled segments removed'], statistics['corners chamfered'], statistics['pad exits narrowed'], statistics['tidy: nets done change by change'], statistics['tidy: nets left as they were']))
 open_after = sum(len(components(net)) - 1 for net, count in order)
 
 # ---- write the board: ripped tracks / vias out, new ones in
