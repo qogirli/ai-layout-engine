@@ -37,6 +37,8 @@ name=$(basename "$board" _routed.kicad_pcb); mkdir -p logs
 sidecars() { for s in kicad_pro kicad_dru clearance_matrix.json; do cp "stage2_kicad/$1.$s" "stage2_kicad/$2.$s"; done; }
 refill() { kicad-cli pcb drc --severity-all --refill-zones --save-board --format json -o "logs/drc_$1.json" "stage2_kicad/$1.kicad_pcb" > "$out/refill.log" 2>&1; }
 open_count() { $PY -c "import json, sys; print(len(json.load(open(sys.argv[1], encoding='utf-8')).get('unconnected_items', [])))" "logs/drc_$1.json" 2>/dev/null || echo "?"; }
+# the errors the completion step repairs itself in the next round: copper too close / shorted, loose track ends and vias
+fixable_count() { $PY -c "import json, sys; print(sum(1 for v in json.load(open(sys.argv[1], encoding='utf-8')).get('violations', []) if v.get('type') in ('clearance', 'shorting_items', 'tracks_crossing', 'hole_clearance', 'track_dangling', 'via_dangling')))" "logs/drc_$1.json" 2>/dev/null || echo "?"; }
 
 current=${name}_rescue0
 cp "$board" "stage2_kicad/$current.kicad_pcb"
@@ -52,9 +54,9 @@ for round in $(seq 1 "$rounds"); do
     sidecars "$current" "$next"; refill "$next"
     echo "== after completion round $round" >> "$out/drc_summary.txt"; drc_summary "logs/drc_$next.json" | tee -a "$out/drc_summary.txt"
     before=$(open_count "$current"); after=$(open_count "$next")
-    note "round $round: $(grep '^rescue: joints' "$out/rescue_round$round.log" | tail -1); DRC open connections $before -> $after"
+    note "round $round: $(grep '^rescue: joints' "$out/rescue_round$round.log" | tail -1); DRC open connections $before -> $after, errors left for the next round $(fixable_count "$next")"
     current=$next
-    [ "$after" = 0 ] && break
+    [ "$after" = 0 ] && [ "$(fixable_count "$next")" = 0 ] && break
     grep -Eq 'joints needed [0-9]+, made 0 .*repairs kept 0 .*pours cleared 0 .*loose pieces removed or cut back 0;' "$out/rescue_round$round.log" && break   # nothing changed: another round finds the same
 done
 cp "stage2_kicad/$current.kicad_pcb" "$out/${name}_rescued.kicad_pcb"; cp "logs/drc_$current.json" "$out/drc_${name}_rescued.json"

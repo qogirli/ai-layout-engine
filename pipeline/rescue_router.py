@@ -201,8 +201,8 @@ tiny_segments = set()
 for sg in find(root, 'segment'):
     s = find(sg, 'start')[0]; e = find(sg, 'end')[0]; w = float(find(sg, 'width')[0][1]); layer = find(sg, 'layer')[0][1]
     p, q = (float(s[1]), float(s[2])), (float(e[1]), float(e[2]))
-    item = Item('track', child_text(sg, 'net'), [layer], LineString([p, q]).buffer(w / 2, 8), uuid_text=child_text(sg, 'uuid'), locked=bool(find(sg, 'locked')), ends=(p, q), width=w)
-    if math.dist(p, q) < 0.005 and not item.locked: tiny_segments.add(item.uuid); continue   # zero-length leftovers of the autorouter ("track has unconnected end")
+    item = Item('track', child_text(sg, 'net'), [layer], (LineString([p, q]) if math.dist(p, q) > 1e-6 else Point(p)).buffer(w / 2, 8), uuid_text=child_text(sg, 'uuid'), locked=bool(find(sg, 'locked')), ends=(p, q), width=w)
+    if math.dist(p, q) < 0.005 and not item.locked: tiny_segments.add(item.uuid)   # zero-length leftovers of the autorouter: still a disc of copper that everything else keeps its distance from
     items.append(item)
 for vi in find(root, 'via'):
     at = find(vi, 'at')[0]; size = float(find(vi, 'size')[0][1])
@@ -922,11 +922,11 @@ for net in sorted(touched):
                         axis = LineString(other.ends); held[0 if axis.distance(Point(it.ends[0])) <= axis.distance(Point(it.ends[1])) else 1] = True
                     else: held = [held[0] or covers[0], held[1] or covers[1]]
                 loose = not all(held)
-            if not loose: continue
+            if not loose and it.uuid not in loose_uuids: continue   # the checker's own list of loose ends is tried too (its test is not exactly this one)
             mark = len(journal); remove_item(i)
             if anchored_parts(net) == reference: changed = True; statistics['stubs removed'] += 1; continue
             undo_to(mark); settled.add(i)
-            if it.kind != 'track': continue   # a via that ties two tracks of one layer together stays
+            if it.kind != 'track' or all(held): continue   # a via that ties two tracks of one layer together stays; so does a track with nothing free to cut
             # the track is needed, but one end is free: something hangs on its body (a branch that ends on it). Cut it back to the outermost thing that hangs on it
             axis = LineString(it.ends); length = axis.length; marks = []
             for o in others:
