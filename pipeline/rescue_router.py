@@ -53,6 +53,13 @@ HIGH_VOLTAGE_WIDTH_FLOOR = 0.4; POWER_WIDTH_FLOOR = 0.25
 POUR_BRIDGE_WIDTHS = [3.0, 2.0, 1.6, 1.2, 1.0, 0.8, 0.6]   # a joint between two pours of a net carries their current: wide first, never the thin signal widths
 POUR_SOLID = 0.8           # a joint ends on pour copper that is at least this wide (a sliver between two clearance areas carries nothing)
 EDGE_CLEARANCE = 0.5       # copper to the board edge where there is room; the floor is the value of the project rules (a pinch point may use it, at a price per cell)
+# Board edge as a cost, not only as a floor (12-06, qogir: "was the edge not a penalty in your weights?"): the first fully routed board had 124 mm of protective-earth track
+# 0.30 - 0.51 mm from the edge although the nearest other copper was 3 - 12 mm away: being near foreign copper cost something, being near the edge cost nothing above the
+# floor, so the cheapest path hugged the edge. Now a cell whose copper comes closer to the edge than EDGE_PREFERRED costs EDGE_FAR_COST more (a free cell costs 10),
+# closer than EDGE_NEAR it costs EDGE_NEAR_COST more, and below EDGE_CLEARANCE (only for a class with a lower floor) the old price of a rip-up cell.
+EDGE_PREFERRED = float(os.environ.get('RESCUE_EDGE_PREFERRED') or 2.0); EDGE_NEAR = 1.0; EDGE_FAR_COST = 10; EDGE_NEAR_COST = 40
+VIA_PAD_GAP = 0.2          # a via ends this far from every surface-mount pad where it can (solder is pulled into a via that touches a pad); closer costs VIA_PAD_COST
+VIA_PAD_COST = 600
 HOLE_CLEARANCE = 0.25
 VIA_COST_MM = 5.0
 ARRAY_COST_MM = 40.0       # a via array of a trunk costs as much as this detour: a layer change of a power path only when there is no way on the layer
@@ -115,6 +122,10 @@ for split in matrix_json.get('split_classes', []):   # a split class keeps the v
     pair_clearance[tuple(sorted((name, parent_class)))] = float(split['to_parent_mm'])
     class_width.setdefault(name, float(split.get('track_width_mm', class_width.get(parent_class, 0.25))))
     class_via.setdefault(name, class_via.get(parent_class, (1.0, 0.5)))
+for name, parent_class in matrix_json.get('class_parent', {}).items():   # a derived class (stage2c_rules.py, NET_CLASSES) belongs to the groups of its parent
+    for group in (STRICT_AGAINST, STRICT_CLASSES, NEVER_RIPPED, POWER_CLASSES):
+        if parent_class in group: group.add(name)
+    if parent_class in HIGH_VOLTAGE and name not in matrix_json.get('inner_layer_classes', []): HIGH_VOLTAGE.add(name)   # outer layers only, like the parent
 largest_clearance = max(list(pair_clearance.values()) + list(PREFERRED.values()) + [base_clearance])
 project_edge = float(pro.get('board', {}).get('design_settings', {}).get('rules', {}).get('min_copper_edge_clearance') or EDGE_CLEARANCE)
 class_edge = matrix_json.get('edge_clearance_mm', {})   # a class with its own edge rule in the rule file (stage2c_rules.py, EDGE_CLEARANCES)
@@ -422,6 +433,7 @@ class Window:
             self.soft_base[layer], self.soft_other[layer] = fields(soft, None)
         # no via on a surface-mount pad of any net, and not closer than the base clearance to the plated holes of the net itself
         self.no_via = rasterize([it.geom.buffer(0.05) for it in near if it.kind == 'pad' and not it.through], x0, y0, g, W, H)
+        self.smd_distance = distance_field(rasterize([it.geom for it in near if it.kind == 'pad' and not it.through], x0, y0, g, W, H), g)   # to the nearest surface-mount pad
         self.own_hole_slack = distance_field(rasterize([it.geom for it in near if it.net == net and it.through], x0, y0, g, W, H), g) - base_clearance
         self.source = {layer: inner_cells(rasterize(joint_geoms(component_a, layer, power), x0, y0, g, W, H)) for layer in COPPER}
         self.target = {layer: inner_cells(rasterize(joint_geoms(component_b, layer, power), x0, y0, g, W, H)) for layer in COPPER}
@@ -429,9 +441,12 @@ class Window:
     def hard(self, layer, radius, relax):
         return (self.hard_base[layer] + relax < radius - 1e-4) | (self.hard_other[layer] < radius - 1e-4) | (self.edge - self.edge_floor < radius - 1e-4)
 
-    def edge_band(self, radius):
-        """closer to the board edge than the distance kept where there is room: allowed, at a price"""
-        return self.edge - EDGE_CLEARANCE < radius - 1e-4
+    def edge_cost(self, radius):
+        """the price of a cell whose copper (radius around the cell centre) is near the board edge: nothing from EDGE_PREFERRED on, more the closer it comes"""
+        gap = self.edge - radius
+        cost = np.zeros(gap.shape, dtype=np.int32)
+        cost[gap < EDGE_PREFERRED - 1e-4] = EDGE_FAR_COST; cost[gap < EDGE_NEAR - 1e-4] = EDGE_NEAR_COST; cost[gap < EDGE_CLEARANCE - 1e-4] = RIP_PENALTY
+        return cost
 
     def soft(self, layer, radius, relax):
         return (self.soft_base[layer] + relax < radius - 1e-4) | (self.soft_other[layer] < radius - 1e-4)
@@ -483,13 +498,14 @@ def search(window, width, relax, use_vias, rip, extra, prefer=(), cluster=0):
     layers = list(COPPER) if use_vias else track_layers
     L = len(layers); size = W * H
     blocked = np.ones((L, H, W), dtype=np.uint8); costly = np.zeros((L, H, W), dtype=np.uint8); source = np.zeros((L, H, W), dtype=bool); target = np.zeros((L, H, W), dtype=bool)
+    edge_price = np.zeros((L, H, W), dtype=np.int32)
     def close_border(mask): mask[0, :] = mask[-1, :] = False; mask[:, 0] = mask[:, -1] = False
     for k, layer in enumerate(layers):
         if layer in track_layers:
             free = ~window.hard(layer, width / 2 + extra, relax); band = window.soft(layer, width / 2 + extra, relax)
             if rip: costly[k] = band
             else: free &= ~band
-            if window.edge_floor < EDGE_CLEARANCE: costly[k] = np.maximum(costly[k], window.edge_band(width / 2 + extra).astype(np.uint8))
+            edge_price[k] = window.edge_cost(width / 2 + extra)
             for wanted, level in prefer:   # closer than a distance that is wanted but not required: at a price, the closer band at a higher one
                 costly[k] = np.maximum(costly[k], (wanted.hard(layer, width / 2 + extra, relax) | wanted.soft(layer, width / 2 + extra, relax)).astype(np.uint8) * level)
             close_border(free)   # closed border: no bounds checks in the loop
@@ -497,13 +513,15 @@ def search(window, width, relax, use_vias, rip, extra, prefer=(), cluster=0):
         elif use_vias:   # a plane layer: only reached through a via, never walked on
             source[k] = window.source[layer]; target[k] = window.target[layer]
     via_free = np.zeros((H, W), dtype=bool); via_costly = np.zeros((H, W), dtype=bool)
+    via_price = np.zeros((H, W), dtype=np.int32)
     if use_vias:
         via_free = (~window.no_via if not cluster else distance_field(window.no_via, g) >= via_diameter / 2) & (window.own_hole_slack >= via_diameter / 2 + extra)
         for layer in COPPER:
             via_free &= ~window.hard(layer, via_diameter / 2 + extra, relax); band = window.soft(layer, via_diameter / 2 + extra, relax)
             if rip: via_costly |= band
             else: via_free &= ~band
-        if window.edge_floor < EDGE_CLEARANCE: via_costly |= window.edge_band(via_diameter / 2 + extra)
+        via_price = 10 * window.edge_cost(via_diameter / 2 + extra)   # one via cell stands for about ten track cells
+        if not cluster: via_price = via_price + VIA_PAD_COST * (window.smd_distance < via_diameter / 2 + VIA_PAD_GAP - 1e-4)
         for wanted, level in prefer:
             for layer in COPPER: via_costly |= wanted.hard(layer, via_diameter / 2 + extra, relax) | wanted.soft(layer, via_diameter / 2 + extra, relax)
         close_border(via_free)
@@ -511,8 +529,10 @@ def search(window, width, relax, use_vias, rip, extra, prefer=(), cluster=0):
             if layer not in track_layers: source[k] &= via_free; target[k] &= via_free
     if not source.any(): return 'no free start', None
     if not target.any(): return 'no free end', None
-    blocked_flat = blocked.tobytes(); costly_flat = costly.tobytes(); target_flat = target.astype(np.uint8).tobytes()
-    via_flat = via_free.astype(np.uint8).tobytes(); via_costly_flat = via_costly.astype(np.uint8).tobytes()
+    blocked_flat = blocked.tobytes(); target_flat = target.astype(np.uint8).tobytes()
+    penalty_flat = array('i'); penalty_flat.frombytes((RIP_PENALTY * costly.astype(np.int32) + edge_price).astype(np.int32).tobytes())   # price of entering a cell, on top of the step
+    via_flat = via_free.astype(np.uint8).tobytes()
+    via_penalty_flat = array('i'); via_penalty_flat.frombytes((8 * RIP_PENALTY * via_costly.astype(np.int32) + via_price).astype(np.int32).tobytes())
     walk = [layer in track_layers for layer in layers]
     ys, xs = np.nonzero(target.any(axis=0)); tx0, tx1, ty0, ty1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
     # whole-number costs (10 per cell, 14 per diagonal step): exact sums, so a cell is never taken twice because of rounding
@@ -528,10 +548,10 @@ def search(window, width, relax, use_vias, rip, extra, prefer=(), cluster=0):
         rim = s.copy()
         if walk[k]: rim[1:-1, 1:-1] &= ~(s[1:-1, 1:-1] & s[:-2, 1:-1] & s[2:, 1:-1] & s[1:-1, :-2] & s[1:-1, 2:])
         for y, x in zip(*(a.tolist() for a in np.nonzero(rim))):
-            index = k * size + y * W + x; first_cost = RIP_PENALTY * costly_flat[index]; dist[index] = first_cost
+            index = k * size + y * W + x; first_cost = penalty_flat[index]; dist[index] = first_cost
             heapq.heappush(heap, (first_cost + remaining(x, y), first_cost, index))
     moves = [(-1, 10, 0, 0), (1, 10, 0, 0), (-W, 10, 0, 0), (W, 10, 0, 0), (-W - 1, 14, -1, -W), (-W + 1, 14, 1, -W), (W - 1, 14, -1, W), (W + 1, 14, 1, W)]
-    via_cost = int(round(10 * (ARRAY_COST_MM if cluster else VIA_COST_MM) / g)); via_rip_cost = 8 * RIP_PENALTY; goal = -1; expanded = 0
+    via_cost = int(round(10 * (ARRAY_COST_MM if cluster else VIA_COST_MM) / g)); goal = -1; expanded = 0
     while heap:
         f, d, index = heapq.heappop(heap)
         if d > dist[index]: continue
@@ -544,20 +564,20 @@ def search(window, width, relax, use_vias, rip, extra, prefer=(), cluster=0):
                 other = index + offset
                 if blocked_flat[other]: continue
                 if side_x and (blocked_flat[index + side_x] or blocked_flat[index + side_y]): continue   # no cutting of corners
-                nd = d + cost + RIP_PENALTY * costly_flat[other]
+                nd = d + cost + penalty_flat[other]
                 if nd < dist[other]:
                     dist[other] = nd; parent[other] = index
                     oy, ox = divmod(other - k * size, W)
                     heapq.heappush(heap, (nd + remaining(ox, oy), nd, other))
         if use_vias and via_flat[cell]:
-            step = via_cost + (via_rip_cost if via_costly_flat[cell] else 0)
+            step = via_cost + via_penalty_flat[cell]
             for k2 in range(L):
                 if k2 == k: continue
                 other = k2 * size + cell
                 if walk[k2]:
                     if blocked_flat[other]: continue
                 elif not target_flat[other]: continue
-                nd = d + step + RIP_PENALTY * costly_flat[other]
+                nd = d + step + penalty_flat[other]
                 if nd < dist[other]:
                     dist[other] = nd; parent[other] = index
                     heapq.heappush(heap, (nd + remaining(x, y), nd, other))

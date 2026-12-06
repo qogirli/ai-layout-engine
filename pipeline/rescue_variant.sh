@@ -24,14 +24,7 @@ note() { echo "$1 $(date -u +%FT%TZ)" | tee -a "$status"; publish_progress "$1";
 source "$pipeline_dir/common.sh"
 cd "$data"
 if [ -n "$preset" ]; then
-    eval "$($PY -c "
-import json, shlex, sys
-preset = json.load(open('rules/route_presets.json', encoding='utf-8'))[sys.argv[1]]
-names = {'class_widths': 'CLASS_WIDTHS', 'class_vias': 'CLASS_VIAS', 'clearances': 'CLEARANCES', 'base_clearance': 'BASE_CLEARANCE_MM', 'edge_clearances': 'EDGE_CLEARANCES', 'min_track_width': 'MIN_TRACK_WIDTH_MM',
-         'rescue_preferred': 'RESCUE_PREFERRED'}
-for key, name in names.items():
-    if key in preset: print('export %s=%s' % (name, shlex.quote(preset[key] if isinstance(preset[key], str) else json.dumps(preset[key]))))
-" "$preset")" || { note "rule preset not found"; exit 0; }
+    apply_preset "$preset" || { note "rule preset not found"; exit 0; }
     note "rule preset applied"
 fi
 board=$(ls "$src"/*_routed.kicad_pcb 2>/dev/null | head -1)
@@ -45,6 +38,7 @@ fixable_count() { $PY -c "import json, sys; print(sum(1 for v in json.load(open(
 
 current=${name}_rescue0
 cp "$board" "stage2_kicad/$current.kicad_pcb"
+[ -n "${PLANE_ZONE_CLEARANCE_MM:-}" ] && $PY stage2_kicad/zone_clearance.py "stage2_kicad/$current.kicad_pcb" plane_ "$PLANE_ZONE_CLEARANCE_MM" > "$out/zone_clearance.log" 2>&1
 $KICAD_PYTHON stage2_kicad/stage2c_rules.py "stage2_kicad/$current.kicad_pcb" > "$out/rules.log" 2>&1
 refill "$current"
 echo "== before the completion step" >> "$out/drc_summary.txt"; drc_summary "logs/drc_$current.json" | tee -a "$out/drc_summary.txt"

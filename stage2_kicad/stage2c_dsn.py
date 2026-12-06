@@ -104,6 +104,8 @@ if len(layer_names) < 2: raise ValueError('cannot read the layer names of the DS
 OUTER_LAYERS = f'{layer_names[0]} {layer_names[-1]}'   # first and last copper layer of the stack
 OUTER_ONLY = [c for c in os.environ.get('OUTER_ONLY_CLASSES', 'Mains,ProtectiveEarth,DirectCurrentBus').split(',') if c]
 OUTER_ONLY += [name for name, parent in split_names if parent in OUTER_ONLY]
+# a class derived from an outer-layers-only class (stage2c_rules.py, NET_CLASSES) follows it, unless the net-class file lets it use the inner signal layer
+OUTER_ONLY += [name for name, parent in matrix.get('class_parent', {}).items() if parent in OUTER_ONLY and name not in matrix.get('inner_layer_classes', []) and name not in OUTER_ONLY]
 restricted = []
 for name in OUTER_ONLY:
     match = re.search(r'\(class\s+"?' + re.escape(name) + r'"?[\s\n]', text)
@@ -156,6 +158,20 @@ for a, b, value in matrix['pairs']:
     if 'LowVoltageSignal' in (a, b) and a != b:
         other = a if b == 'LowVoltageSignal' else b
         halo_rule[other] = max(halo_rule.get(other, 0.0), value)
+# POUR_GUARD=1 (12-06, pour_guard.py): the edge of the filled copper of every trunk pour becomes a thin fixed wire of the pour's net, so that the router keeps the
+# class clearance from the pour (the keepout has no net: foreign tracks and vias ended 0 - 0.85 mm from the pour outline and the filler then cut 2.5 mm out of the
+# pour around them). With the guard the keepout follows the filled copper too (pulled inwards by the same inset), not the planned outline: where the filler
+# has already pulled the pour back from a pad of another net, that pad keeps its way out.
+guard_on = os.environ.get('POUR_GUARD') == '1'
+guard_note, guard_wires, guard_fills = 'off', [], {}
+if guard_on:
+    try:
+        import pour_guard
+        net_token = {token.strip('"'): token for token in re.findall(r'\(net\s+("[^"]+"|[^\s()]+)\s*\(pins', text[text.index('(network'):])}
+        guard_wires, guard_fills, guard_report = pour_guard.dsn_wires(board_path.read_text(encoding='utf-8'), {'F.Cu': layer_names[0], 'B.Cu': layer_names[-1]}, net_token, units_per_mm)
+        guard_note = ', '.join(f'{key} {value}' for key, value in guard_report.items())
+    except Exception as error:   # no shapely, odd fill: the DSN keeps the keepouts only
+        guard_note = f'not done: {type(error).__name__}'; guard_wires, guard_fills = [], {}
 keepout_note = 'off'
 if inset_mm >= 0:
     try:
@@ -193,6 +209,10 @@ if inset_mm >= 0:
             points = [(float(a), float(b)) for a, b in re.findall(r'\(xy ([\d.\-]+) ([\d.\-]+)\)', outline_text)]
             pour = Polygon(points)
             if not pour.is_valid: pour = pour.buffer(0)
+            filled = guard_fills.get((name_match.group(1), layer_match.group(1)))
+            if filled:   # guard on: the keepout follows the copper the filler left, not the planned outline
+                from shapely.ops import unary_union
+                pour = unary_union(filled)
             pour_class = board.FindNet(net_match.group(1)).GetNetClassName()
             halo_mm = halo_rule.get(pour_class, 0.0) if halo_on else 0.0
             if halo_mm > 0.2 + 1e-6:
@@ -232,5 +252,34 @@ if inset_mm >= 0:
         keepout_note = f'{len(keepouts)} keepouts from {pour_count} pours (inset {inset_mm} mm, {keepout_area:.0f} mm2, {tiny_parts} thin parts dropped, {several_outlines} zones left as planes), {len(blocked_pads)} pads of other nets with the centre inside' + (f'; halo on {halo_pours} pours with {halo_doors} doors, {len(halo_failed)} pours fell back to the inset keepout {sorted(set(halo_failed))}' if halo_on else '')
     except Exception as error:   # no shapely, odd zone: the DSN keeps the planes only
         keepout_note = f'not done: {error}'
+# SMD_VIA_KEEPOUT_MM (env; empty = off; 12-06 layout review): no via on or right beside an SMD pad. A plain via in or at a pad pulls the solder into its hole
+# during reflow (a classic assembly defect), and the routed board had 97 of 422 vias touching an SMD pad of their own net and 109 more closer than 0.2 mm,
+# although KiCad writes (attach off) for the via padstacks. Every SMD pad gets a via keepout = its bounding box grown by this value; the router adds the default
+# clearance, so the via ends about 0.2 mm from the pad and is joined to it by a short track. A keepout has the default clearance class: pads of a class with a
+# row against Default in the matrix (isolated side 6 mm, protective earth) get none, their own vias would be fenced off.
+via_keepout_note = 'off'
+if os.environ.get('SMD_VIA_KEEPOUT_MM'):
+    try:
+        grow = float(os.environ['SMD_VIA_KEEPOUT_MM']) * 1e6
+        fenced = {a if b == 'Default' else b for a, b, value in matrix['pairs'] if 'Default' in (a, b) and a != b}
+        via_keepouts = []
+        for footprint in board.Footprints():
+            for pad in footprint.Pads():
+                if pad.GetAttribute() != pcbnew.PAD_ATTRIB_SMD or not pad.GetNetname() or pad.GetNet().GetNetClassName() in fenced: continue
+                extent = pad.GetBoundingBox()
+                for layer_name, token in (('F.Cu', layer_names[0]), ('B.Cu', layer_names[-1])):
+                    if not pad.IsOnLayer(board.GetLayerID(layer_name)): continue
+                    x1, x2 = (extent.GetX() - grow) / 1e6 * units_per_mm, (extent.GetRight() + grow) / 1e6 * units_per_mm
+                    y1, y2 = -(extent.GetBottom() + grow) / 1e6 * units_per_mm, -(extent.GetY() - grow) / 1e6 * units_per_mm   # DSN y runs upwards
+                    via_keepouts.append(f'    (via_keepout "smd_{len(via_keepouts)}" (rect {token} {x1:.1f} {y1:.1f} {x2:.1f} {y2:.1f}))')
+        if via_keepouts:
+            boundary_start = text.index('(boundary'); boundary_end = matching_paren(text, boundary_start)
+            text = text[:boundary_end + 1] + '\n' + '\n'.join(via_keepouts) + text[boundary_end + 1:]
+        via_keepout_note = f'{len(via_keepouts)} SMD pads'
+    except Exception as error:
+        via_keepout_note = f'not done: {type(error).__name__}'
+if guard_wires:
+    wiring_start = text.index('\n  (wiring') + len('\n  (wiring')
+    text = text[:wiring_start] + '\n' + '\n'.join(guard_wires) + text[wiring_start:]
 dsn_path.write_text(text, encoding='utf-8')
-print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', OUTER_LAYERS, restricted, '| isolation rule pseudo nets:', iso_nc_pins, '| router outline shrink:', edge_note, '| split classes:', split_note, '| pour keepouts:', keepout_note)
+print('DSN exported', dsn_path, 'class_class rules', len(rules), 'skipped (class has no nets)', skipped, '| outer layers only:', OUTER_LAYERS, restricted, '| isolation rule pseudo nets:', iso_nc_pins, '| router outline shrink:', edge_note, '| split classes:', split_note, '| pour keepouts:', keepout_note, '| pour guard wires:', guard_note, '| via keepouts:', via_keepout_note)

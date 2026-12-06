@@ -29,3 +29,18 @@ render_board() {   # board prefix: copper of the outer layers and of the inner p
     done
     $PY stage2_kicad/svg_to_png.py 2600 "$out/${prefix}"_*.svg > /dev/null 2>&1 && rm -f "$out/${prefix}"_*.svg
 }
+
+# apply_preset NAME: the rule switches of a named rule set (rules/route_presets.json of the data repository) as environment variables, so that the routing run
+# and the completion run of a board write the same rules next to it. Returns 1 when the preset does not exist. Call it inside the data directory.
+apply_preset() {
+    eval "$($PY -c "
+import json, shlex, sys
+preset = json.load(open('rules/route_presets.json', encoding='utf-8'))[sys.argv[1]]
+names = {'class_widths': 'CLASS_WIDTHS', 'class_vias': 'CLASS_VIAS', 'clearances': 'CLEARANCES', 'base_clearance': 'BASE_CLEARANCE_MM', 'edge_clearances': 'EDGE_CLEARANCES',
+         'min_track_width': 'MIN_TRACK_WIDTH_MM', 'rescue_preferred': 'RESCUE_PREFERRED', 'net_classes': 'NET_CLASSES', 'inner_plane_clearance': 'INNER_PLANE_CLEARANCE_MM',
+         'plane_zone_clearance': 'PLANE_ZONE_CLEARANCE_MM', 'edge_shrink': 'EDGE_SHRINK_MM', 'pour_guard': 'POUR_GUARD', 'smd_via_keepout': 'SMD_VIA_KEEPOUT_MM',
+         'rescue_edge_preferred': 'RESCUE_EDGE_PREFERRED', 'rescue_protect_pours': 'RESCUE_PROTECT_POURS'}
+for key, name in names.items():
+    if key in preset: print('export %s=%s' % (name, shlex.quote(preset[key] if isinstance(preset[key], str) else json.dumps(preset[key]))))
+" "$1")" || return 1
+}

@@ -42,6 +42,9 @@ on:
       base_clearance:
         description: 其余网络之间的基本间距（mm），空 = 0.2
         default: ""
+      preset:
+        description: 规则组的名字（私有数据仓库 rules/route_presets.json 里的键，和补线步骤用同一组）；填了就覆盖上面单项的线宽、过孔、间距开关
+        default: ""
 
 permissions:
   contents: read
@@ -84,6 +87,7 @@ jobs:
           CLASS_VIAS: ${{ inputs.class_vias }}
           CLEARANCES: ${{ inputs.clearances }}
           BASE_CLEARANCE_MM: ${{ inputs.base_clearance }}
+          ROUTE_PRESET: ${{ inputs.preset }}
         run: bash engine/pipeline/route_variant.sh data "${{ matrix.variant }}" "${{ inputs.passes1 }}" "${{ inputs.passes2 }}"
       - name: 结果推回私有仓库
         if: always()

@@ -92,6 +92,47 @@ for _key, _value in json.loads(os.environ.get('CLEARANCES') or '{}').items():
         if (_b == '*' and _a in _pair and 'IsolatedSecondary' not in _pair) or _pair == tuple(sorted((_a, _b))): matrix[_pair] = float(_value)   # the 6 mm reinforced isolation stays
     if _b != '*' and tuple(sorted((_a, _b))) not in matrix and _a in CLASSES and _b in CLASSES: pair(_a, _b, float(_value))   # a pair the stage-1 rule set has no row for
 
+# NET_CLASSES (env, path of a JSON file inside the data repository, e.g. rules/net_classes.json; 12-06 review of the first fully routed board): voltage classes for
+# the nets the zone test above leaves in Default (70 of 170 nets there: a net falls into Default as soon as one of its parts sits outside the low-voltage zones, so
+# divider-chain nodes at mains potential and gate-drive lines alike had only the base clearance against mains copper). The file names the nets (board data, kept out
+# of this repository):
+#   "members":         {class: [nets]}  nets moved into an existing class (the nets that really are low voltage)
+#   "derived_classes": [{"name", "parent", "nets", "within_mm", "clearances": {class: mm}}]  a new class that behaves like its parent against every other class (and
+#                      is seen as its parent by the other derived classes), except: "within_mm" between two nets of the class, "clearances" against the named classes.
+#                      "inner_layers": true = the class may use the inner signal layer although its parent may not.
+#                      Used for (a) nets on the same wire (through a choke winding, an NTC, a current-transformer primary): no mains-to-mains distance between them,
+#                      (b) nodes inside a resistor chain / snubber / start-up chain: mains or bus potential against low voltage, but only a part of it against their
+#                      own chain neighbours (the 0805 / 1206 parts of the chain fix that distance anyway), (c) the floating bootstrap supplies of the power module.
+derived_parent = {}; inner_layer_classes = []
+if os.environ.get('NET_CLASSES'):
+    _config = json.loads((here.parent / os.environ['NET_CLASSES']).read_text(encoding='utf-8'))
+    def _move(nets, name):
+        for _nets in members.values():
+            for _net in nets:
+                if _net in _nets: _nets.remove(_net)
+        members.setdefault(name, []).extend(nets)
+    for _name, _nets in _config.get('members', {}).items():
+        if _name in CLASSES: _move([n for n in _nets if n in net_parts], _name)
+    for _derived in _config.get('derived_classes', []):
+        _name, _parent = _derived['name'], _derived['parent']
+        _nets = [n for n in _derived['nets'] if n in net_parts]
+        if not _nets or _parent not in CLASSES or _name in CLASSES: continue
+        _width, _via, _drill = CLASSES[_parent]
+        if _name in CLASS_WIDTH_OVERRIDES: _width = float(CLASS_WIDTH_OVERRIDES[_name])
+        _own_via = json.loads(os.environ.get('CLASS_VIAS') or '{}').get(_name)
+        if _own_via: _via, _drill = float(_own_via[0]), float(_own_via[1])
+        for _other in list(CLASSES):   # like the parent against everything; another derived class counts as its own parent
+            _value = matrix.get(tuple(sorted((_parent, derived_parent.get(_other, _other)))))
+            if _value is not None: pair(_name, _other, _value)
+        if (_parent, _parent) in matrix: pair(_name, _name, matrix[(_parent, _parent)])
+        if _derived.get('within_mm') is not None: pair(_name, _name, float(_derived['within_mm']))
+        CLASSES[_name] = (_width, _via, _drill); derived_parent[_name] = _parent
+        if _derived.get('inner_layers'): inner_layer_classes.append(_name)   # may use the inner signal layer although its parent is an outer-layers-only class (rule R2)
+        _move(_nets, _name)
+    for _derived in _config.get('derived_classes', []):   # the listed exceptions, once every class exists
+        for _other, _value in _derived.get('clearances', {}).items():
+            if _derived['name'] in derived_parent and _other in CLASSES: pair(_derived['name'], _other, float(_value))
+
 # Bus divider midpoint (12-06, route runs B / A2 / B2 on 10:3 / 8:3 / 10:2). R97 / R98 are 1206 parts whose two pads are VBUS1 and $2N4299, both in the
 # DirectCurrentBus class (rule 2.5 mm between potentials), but their pads are only 1.75 mm apart: the router saw each pad inside the clearance zone of the other
 # and left a door of 0.16 mm (pad 2.96 mm - 2.5 mm - 0.3 mm half track) to get out. 0 of 16 pads of R97 / R98 on four boards had a track, a via or a pour, while
@@ -137,6 +178,19 @@ for split in SPLIT_CLASSES:
         lines.append(f'(rule "{split["name"]} {net} - {split["parent"]}"\n  (constraint clearance (min {split["to_parent_mm"]}mm))\n'
                      f'  (condition "A.NetName != \'\' && B.NetName != \'\' && ((A.NetName == \'{net}\' && B.NetClass == \'{split["parent"]}\') || '
                      f'(B.NetName == \'{net}\' && A.NetClass == \'{split["parent"]}\'))"))')
+# INNER_PLANE_CLEARANCE_MM (env; 12-06, qogir: "why do the vias cut such large holes into the copper"): the matrix values against mains / bus copper are
+# outer-layer distances (creepage over the board surface). The same value was used on the inner plane layer, where every mains pad and via cut a 2.5 mm ring out
+# of the ground plane (104 of them: about 17 % of the board area). Inside the laminate there is no surface to creep over (IPC-2221 internal conductors, 301 - 500 V:
+# 0.25 mm), so on the plane layer the mains / bus classes (and the classes derived from them) keep this value from the PGND plane; protective earth and the
+# isolated side keep their matrix values on every layer.
+INNER_PLANE_LAYER = os.environ.get('INNER_PLANE_LAYER') or 'In1.Cu'
+inner_plane_mm = float(os.environ.get('INNER_PLANE_CLEARANCE_MM') or 0)
+inner_plane_classes = sorted(name for name in CLASSES if derived_parent.get(name, name) in ('Mains', 'DirectCurrentBus')
+                             and matrix.get(tuple(sorted((name, 'PGND'))), 0) > inner_plane_mm) if inner_plane_mm > 0 else []
+if inner_plane_classes:
+    _high_a = ' || '.join(f"A.NetClass == '{name}'" for name in inner_plane_classes); _high_b = _high_a.replace('A.', 'B.')
+    lines.append(f'(rule "inner plane: mains and bus to the ground plane"\n  (layer "{INNER_PLANE_LAYER}")\n  (constraint clearance (min {inner_plane_mm}mm))\n'
+                 f"  (condition \"(({_high_a}) && B.NetClass == 'PGND') || (({_high_b}) && A.NetClass == 'PGND')\"))")
 # a part's own pad pitch is fixed by its maker (BD1 bridge 2.08 mm, U6 triac 2.74 mm between mains pads): exempt pad-to-pad
 # inside the same footprint (later rules win in KiCad); copper between those pads still follows the matrix
 # 12-05: the bus-capacitor balancing resistors R97 / R98 / R103 / R104 (1206, across about half the bus) and the doubler
@@ -159,5 +213,6 @@ board_path.with_suffix('.kicad_dru').write_text('\n'.join(lines) + '\n', encodin
 # ---- matrix for the DSN patch
 board_path.with_suffix('.clearance_matrix.json').write_text(json.dumps(
     {'base_clearance_mm': BASE_CLEARANCE, 'pairs': [[a, b, v] for (a, b), v in sorted(matrix.items())], 'split_classes': SPLIT_CLASSES,
-     'edge_clearance_mm': EDGE_CLEARANCES}, indent=1), encoding='utf-8')
+     'edge_clearance_mm': EDGE_CLEARANCES, 'class_parent': derived_parent, 'inner_layer_classes': inner_layer_classes,
+     'inner_plane': {'layer': INNER_PLANE_LAYER, 'clearance_mm': inner_plane_mm, 'classes': inner_plane_classes}}, indent=1), encoding='utf-8')
 print('classes', {name: len(nets) for name, nets in members.items()}, 'matrix pairs', len(matrix))

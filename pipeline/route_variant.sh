@@ -17,13 +17,15 @@ note() { echo "$1 $(date -u +%FT%TZ)" | tee -a "$status"; publish_progress "$1";
 source "$pipeline_dir/common.sh"
 name=CP15_$tag; tname=${name}T          # T = with the pours
 cd "$data"
+# ROUTE_PRESET: a rule set of rules/route_presets.json of the data repository (the same names the completion step takes); it overrides the single switches
+if [ -n "${ROUTE_PRESET:-}" ]; then apply_preset "$ROUTE_PRESET" || { note "rule preset not found"; exit 0; }; note "rule preset applied"; fi
 # a prebuilt.kicad_pcb in the variant folder replaces the rebuild (used to test the routing stages on an older board)
 needed="trunks_CP15.json"; [ -f "$src/prebuilt.kicad_pcb" ] || needed="$needed plan23_sequential.json plan23_floorplan.json"
 for f in $needed; do [ -f "$src/$f" ] || { note "missing $f: run the trunk-first run first"; exit 0; }; done
 mkdir -p logs stage2_kicad/work/$tname
 copy_sidecars() { for suffix in kicad_pro kicad_dru clearance_matrix.json; do cp "stage2_kicad/$1.$suffix" "stage2_kicad/$2.$suffix"; done; }
-board_drc() {   # board name suffix [refill]
-    kicad-cli pcb drc --severity-all ${3:+--refill-zones} --format json -o "logs/drc_$2.json" "$1" > /dev/null 2>&1
+board_drc() {   # board name suffix [refill] [save]
+    kicad-cli pcb drc --severity-all ${3:+--refill-zones} ${4:+--save-board} --format json -o "logs/drc_$2.json" "$1" > /dev/null 2>&1
     drc_summary "logs/drc_$2.json" | tee -a "$out/drc_summary.txt"; cp "logs/drc_$2.json" "$out/"
 }
 
@@ -36,11 +38,13 @@ else
     build_candidate "$src/plan23_sequential.json" "$name" "$src/plan23_floorplan.json" > "$out/build.log" 2>&1
     note "CP15 rebuilt"
 fi
+[ -n "${PLANE_ZONE_CLEARANCE_MM:-}" ] && $PY stage2_kicad/zone_clearance.py "stage2_kicad/cand_$name.kicad_pcb" plane_ "$PLANE_ZONE_CLEARANCE_MM" >> "$out/build.log" 2>&1
 $KICAD_PYTHON stage3_pi/apply_trunks.py "stage2_kicad/cand_$name.kicad_pcb" "$src/trunks_CP15.json" "stage2_kicad/cand_$tname.kicad_pcb" > "$out/apply_trunks.log" 2>&1
 [ -f "stage2_kicad/cand_$tname.kicad_pcb" ] || { note "apply_trunks failed (see apply_trunks.log)"; exit 0; }
 copy_sidecars "cand_$name" "cand_$tname"
 tail -1 "$out/apply_trunks.log" >> "$status"
-echo "== with pours, before routing" >> "$out/drc_summary.txt"; board_drc "stage2_kicad/cand_$tname.kicad_pcb" "${tname}_pours" refill
+echo "== with pours, before routing" >> "$out/drc_summary.txt"; # with the guard wires (POUR_GUARD=1) the router follows the FILLED copper of this board, so the fill of the rule-aware filler is saved into it
+board_drc "stage2_kicad/cand_$tname.kicad_pcb" "${tname}_pours" refill ${POUR_GUARD:+save}
 render_board "stage2_kicad/cand_$tname.kicad_pcb" pours
 note "pours applied, DRC done"
 
