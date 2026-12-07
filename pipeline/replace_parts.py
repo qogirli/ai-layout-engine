@@ -192,6 +192,11 @@ for entry in plan.get('drop_locked_vias', []):
     x0, y0, x1, y1 = map(float, entry['box']); window = MultiPoint([(x0, y0), (x1, y1)]).envelope
     for i, it in enumerate(items):
         if it.alive and it.net == entry['net'] and it.kind == 'via' and window.contains(it.geom): it.alive = False; dead.append(i); relaid += 1
+# "drop_vias": [{"net": net, "at": [x, y]}, ...]: single vias by their place (12-07, the owner: vias that change no layer and carry nothing are left-overs of
+# earlier routing. The list comes from a via audit: one layer only, or a stitching via without current whose net stays joined without it)
+for entry in plan.get('drop_vias', []):
+    for i, it in enumerate(items):
+        if it.alive and it.kind == 'via' and it.net == entry['net'] and math.hypot(it.ends[0][0] - entry['at'][0], it.ends[0][1] - entry['at'][1]) < 0.05: it.alive = False; dead.append(i); relaid += 1
 # "drop_zones": [{"net": net, "layer": layer, "box": [x0, y0, x1, y1]}, ...]: the pours of the net on the layer whose outline lies in the box are taken out
 dropped_zones = plan.get('drop_zones', [])
 def zone_dropped(net, layer, shape):
@@ -286,7 +291,7 @@ def block_end(start):
             depth -= 1
             if depth == 0: return index + 1
         index += 1
-dead_ids = {items[i].uuid for i in dead if items[i].uuid}; pieces, cursor, taken, rewritten = [], 0, 0, 0; added_zones = 0
+dead_ids = {items[i].uuid for i in dead if items[i].uuid}; pieces, cursor, taken, rewritten = [], 0, 0, 0; added_zones = 0; dropped_pads = 0
 import uuid as uuid_module
 def turn_angles(block, turn):
     def one(match):
@@ -323,6 +328,25 @@ for match in re.finditer(r'\n\t\((segment|via|arc|footprint|zone)[ \n]', text):
                 pieces.append(text[cursor:start + outline]); pieces.append('(polygon\n\t\t\t(pts\n%s\n\t\t\t)\n\t\t)' % rows); cursor = close; entry['used'] = True; rewritten += 1; break
     elif match.group(1) == 'footprint':
         reference = re.search(r'\(property "Reference" "([^"]*)"', block)
+        # "drop_pads": [{"ref": ref, "at": [x, y]}, ...]: the pad of the part that stands at this place of the board is taken out of its footprint (a fixing
+        # hole of a heatsink the owner gave up: 12-07, the hole and its keepout stood in the only short way of a power net)
+        wanted = [entry for entry in plan.get('drop_pads', []) if reference and entry['ref'] == reference.group(1)]
+        if wanted:
+            origin = re.search(r'\(at ([-\d.]+) ([-\d.]+)(?: ([-\d.]+))?\)', block); turn_now = math.radians(float(origin.group(3) or 0.0)); kept, at = [], 0
+            for pad in re.finditer(r'\n\t\t\(pad ', block):
+                if pad.start() < at: continue
+                first = pad.start() + 3; depth, index = 0, first
+                while True:
+                    if block[index] == '(': depth += 1
+                    elif block[index] == ')':
+                        depth -= 1
+                        if depth == 0: break
+                    index += 1
+                place = re.search(r'\(at ([-\d.]+) ([-\d.]+)', block[first:index]); px, py = float(place.group(1)), float(place.group(2))
+                x = float(origin.group(1)) + px * math.cos(turn_now) + py * math.sin(turn_now); y = float(origin.group(2)) - px * math.sin(turn_now) + py * math.cos(turn_now)
+                if any(math.hypot(x - entry['at'][0], y - entry['at'][1]) < 0.05 for entry in wanted): kept.append(block[at:pad.start()]); at = index + 1; dropped_pads += 1
+            block = ''.join(kept) + block[at:]
+            if reference.group(1) not in moves: pieces.append(text[cursor:start]); pieces.append(block); cursor = end; continue
         if not reference or reference.group(1) not in moves: continue
         at = re.search(r'\(at ([-\d.]+) ([-\d.]+)(?: ([-\d.]+))?\)', block)
         x, y, turn = moves[reference.group(1)]; angle = (float(at.group(3) or 0.0) + turn) % 360
@@ -347,5 +371,5 @@ if '--verify' in args and moves:   # read the written board again with the same 
     print('verify: largest area by which a written pad differs from its planned shape %.4f mm2' % worst)
     if worst > 0.02: print('verify FAILED'); sys.exit(1)
 if report_path: json.dump(report, open(report_path, 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
-print('replace parts: asked %d; moved %d; stay %d; nets to lay again %d (%d tracks and vias); tracks that only doubled a pour %d; tracks and vias taken out %d (of %d planned); footprints rewritten %d; largest move %.1f mm; tracks and vias in keepout areas or inside an isolation distance cleared %d; pours added by hand %d'
-      % (len(report), len(moves), len(report) - len(moves), len(plan.get('relay_nets', [])), relaid, doubling, taken, len(dead_ids), rewritten, max((r.get('moved_mm', 0.0) for r in report), default=0.0), cleared, added_zones))
+print('replace parts: asked %d; moved %d; stay %d; nets to lay again %d (%d tracks and vias); tracks that only doubled a pour %d; tracks and vias taken out %d (of %d planned); footprints rewritten %d; largest move %.1f mm; tracks and vias in keepout areas or inside an isolation distance cleared %d; pours added by hand %d; pads taken out of footprints %d'
+      % (len(report), len(moves), len(report) - len(moves), len(plan.get('relay_nets', [])), relaid, doubling, taken, len(dead_ids), rewritten, max((r.get('moved_mm', 0.0) for r in report), default=0.0), cleared, added_zones, dropped_pads))
