@@ -1,4 +1,4 @@
-"""Two checks that the design-rule check of KiCad does not make, because it compares copper of the SAME layer only (12-07: a reviewer found both by eye).
+"""Checks that the design-rule check of KiCad does not make (12-07: reviewers found all four by eye).
 
 usage: check_across_layers.py BOARD [--holes screw_holes.json] [--trunks power_trunks.json] [--report OUT.json]      (run from the data repository root)
 
@@ -8,6 +8,11 @@ usage: check_across_layers.py BOARD [--holes screw_holes.json] [--trunks power_t
    counted apart from tracks, vias and pours: a pad that is too close is a matter of the placement.
 2. Copper round the screw holes (screw_holes.json, the file of add_screw_keepouts.py): no track, via or pour of any layer inside the keep-out of a hole
    (the circle, cut at its "clip" line where one is given). Pads are listed apart.
+
+3. Vias in SMD pads: a via whose hole lies in a surface-mount pad of its own net draws the solder away from the part. The routers set such vias where a
+   pad is the only free place; a person sets the via beside the pad.
+4. Tracks below the width of their class: the completion router may lay a joint thinner than the class asks when nothing else fits. Short necks at a
+   pad are usual; long stretches are not. Counted: nets with more than THIN_LONG mm of such track.
 
 Prints counts only. Places, nets and distances go to the report (a file of the data repository).
 """
@@ -74,10 +79,31 @@ if holes_file and os.path.exists(holes_file):
                 else: in_keepout += 1
         holes_report.append({'name': hole['name'], 'radius': r, 'clip': hole.get('clip'), 'nearest_copper_from_centre': nearest, 'inside_keepout': inside})
 
+# ---- 3. vias in SMD pads of their own net
+class_via, class_width = env['class_via'], env['class_width']; vias_in_pads = []
+for it in items:
+    if it.kind != 'via': continue
+    hole = Point(it.ends[0]).buffer((it.width or class_via.get(class_of(it.net), (0.6, 0.3))[1]) / 2, 12)
+    for j in tree.query(hole):
+        pad = items[int(j)]
+        if pad.kind == 'pad' and not pad.through and pad.net == it.net and pad.geom.intersects(hole):
+            vias_in_pads.append({'net': it.net, 'pad': pad.ref, 'layer': pad.layers[0], 'via_at': [round(it.ends[0][0], 2), round(it.ends[0][1], 2)]}); break
+
+# ---- 4. tracks below the width of their class
+THIN_LONG = 5.0; thin = {}
+for it in items:
+    if it.kind != 'track' or not it.width: continue
+    asked = class_width.get(class_of(it.net), 0.25)
+    if it.width < asked - 0.001:
+        row = thin.setdefault(it.net, {'net': it.net, 'class': class_of(it.net), 'class_width': asked, 'narrowest': it.width, 'length_mm': 0.0})
+        row['narrowest'] = min(row['narrowest'], it.width); row['length_mm'] = round(row['length_mm'] + math.dist(it.ends[0], it.ends[-1]), 2)
+thin_rows = sorted(thin.values(), key=lambda r: -r['length_mm']); thin_long = [r for r in thin_rows if r['length_mm'] > THIN_LONG]
+
 report_path = option('--report')
 if report_path:
-    json.dump({'isolation_distance': ISOLATION, 'slack_between_layers': SLACK, 'isolation_too_close': isolation, 'holes': holes_report}, open(report_path, 'w', encoding='utf-8'),
-              indent=1, ensure_ascii=False)
+    json.dump({'isolation_distance': ISOLATION, 'slack_between_layers': SLACK, 'isolation_too_close': isolation, 'holes': holes_report, 'vias_in_smd_pads': vias_in_pads,
+               'tracks_below_class_width': thin_rows}, open(report_path, 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
 print('across layers: isolation pairs too close %d (tracks, vias or pours %d, of them on another layer %d; pad against pad %d); screw holes %d: tracks, vias or pours '
-      'in a keep-out %d, pads in a keep-out %d' % (len(isolation), len(routed), sum(1 for r in routed if not r['same_layer']), len(isolation) - len(routed), len(holes_report),
-                                               in_keepout, pads_in_keepout))
+      'in a keep-out %d, pads in a keep-out %d; vias in SMD pads of their net %d; nets with more than %g mm of track below the class width %d (all such track %.0f mm)'
+      % (len(isolation), len(routed), sum(1 for r in routed if not r['same_layer']), len(isolation) - len(routed), len(holes_report), in_keepout, pads_in_keepout,
+         len(vias_in_pads), THIN_LONG, len(thin_long), sum(r['length_mm'] for r in thin_rows)))
