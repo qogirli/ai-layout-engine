@@ -69,7 +69,8 @@ note "start: $(open_count "$current") open connections"
 for round in $(seq 1 "$rounds"); do
     next=${name}_rescue$round
     $PY "$pipeline_dir/rescue_router.py" "stage2_kicad/$current.kicad_pcb" "stage2_kicad/$next.kicad_pcb" --drc "logs/drc_$current.json" \
-        --report "$out/rescue_round$round.json" --debug "$out/debug_round$round" > "$out/rescue_round$round.log" 2>&1
+        --report "$out/rescue_round$round.json" --debug "$out/debug_round$round" $( [ "$round" = 1 ] && [ -n "${HAND_ROUTES:-}" ] && [ -f "$HAND_ROUTES" ] && echo --hand "$HAND_ROUTES" ) > "$out/rescue_round$round.log" 2>&1
+    grep -q '^rescue: hand routes' "$out/rescue_round$round.log" && note "$(grep '^rescue: hand routes' "$out/rescue_round$round.log" | tail -1)"   # the tracks the reviewer laid by hand (HAND_ROUTES: a file of the data repository), first round only
     [ -f "stage2_kicad/$next.kicad_pcb" ] || { note "completion round $round wrote no board (see rescue_round$round.log)"; break; }
     sidecars "$current" "$next"; refill "$next"
     echo "== after completion round $round" >> "$out/drc_summary.txt"; drc_summary "logs/drc_$next.json" | tee -a "$out/drc_summary.txt"

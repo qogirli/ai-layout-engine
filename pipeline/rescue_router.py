@@ -837,6 +837,40 @@ def tidy(value): return f'{value:.4f}'.rstrip('0').rstrip('.')
 rebuild_tree()
 report = {'nets': {}, 'pours': [], 'repairs': [], 'summary': {}}
 
+# ---- tracks and vias laid by hand first (--hand FILE of the data repository). 12-07: the routers lay what their costs prefer; a reviewer who looks at one net
+# sees a better way (a branch joined to the far pad of its net instead of the near one, 155 mm for 37). Such a way is written down point by point:
+#   [{"net": N, "layer": "F.Cu", "width": 0.3, "points": [[x, y], [x, y], ...], "why": ".."}, {"net": N, "via": [x, y], "why": ".."}, ...]
+# Every entry is checked on the true shapes with the strict distances like a joint of the router (exact_conflicts, isolation across the layers included). An
+# entry that is too close to anything is NOT laid: the report says to what, how far and how far it should be, and the router joins the net as usual.
+hand_routes = json.load(open(arg('--hand'), encoding='utf-8')) if arg('--hand') and os.path.exists(arg('--hand')) else []
+hand_report = []
+for entry in hand_routes:
+    net = entry['net']
+    if only_nets and net not in only_nets: continue
+    via_diameter = class_via.get(class_of(net), (0.6, 0.3))[0]; width = float(entry.get('width') or class_width.get(class_of(net), 0.25))
+    steps = [('via', tuple(entry['via']))] if 'via' in entry else [('seg', entry['layer'], tuple(a), tuple(b)) for a, b in zip(entry['points'], entry['points'][1:])]
+    fixed, soft = exact_conflicts(net, steps, width, via_diameter, 0.0, True)
+    record = {'net': net, 'what': 'via' if 'via' in entry else '%s %.2f mm, %d points' % (entry['layer'], width, len(entry['points'])), 'laid': not fixed and not soft}
+    if record['laid']: lay(net, steps, width, via_diameter); statistics['hand routes laid'] += 1
+    else:   # what it is too close to: the five worst
+        found = []
+        for shape, on in (pair for step in steps for pair in step_shapes(step, width, via_diameter, 0)):
+            for i in nearby(shape.buffer(largest_clearance + 0.1)):
+                it = items[i]
+                if not it.alive or it.net == net: continue
+                need = clearance_of(net, it.net, True); other_layer = not (on & set(it.layers)) or (it.kind == 'zone' and it.layers[0] in PLANE_LAYERS)
+                if other_layer and need < ISOLATION: continue
+                if other_layer: need -= ACROSS_SLACK
+                distance = shape.distance(it.geom)
+                if distance < need - 0.001: c = shape.centroid; found.append((round(distance - need, 2), it.net or it.kind, it.kind, it.layers[0], round(distance, 2), round(need, 2), round(c.x, 1), round(c.y, 1)))
+            if any(shape.distance(hole) < HOLE_CLEARANCE - 0.003 for hole in holes): found.append((-9.0, 'hole', 'hole', '', 0.0, HOLE_CLEARANCE, 0, 0))
+            if outline is not None and not shape.within(outline.buffer(-edge_floor(class_of(net)) + 0.003)): found.append((-9.0, 'board edge', 'edge', '', 0.0, edge_floor(class_of(net)), 0, 0))
+        record['too_close_to'] = [dict(zip(('short_by', 'net', 'kind', 'layer', 'distance', 'needed', 'x', 'y'), row)) for row in sorted(set(found))[:5]]; statistics['hand routes refused'] += 1
+    hand_report.append(record)
+if hand_routes:
+    report['hand_routes'] = hand_report
+    print('rescue: hand routes asked %d, laid %d, refused %d' % (len(hand_report), statistics['hand routes laid'], statistics['hand routes refused']))
+
 # ---- pours of the open nets first: foreign tracks / vias inside the outline of a pour cut it at the refill (a via of a low-voltage net with its clearance
 # halo is enough to sever a trunk). They are taken out, the fill is predicted without them and their nets are joined again; undone when one of them does
 # not get its connections back. The next refill of the real filler decides; the prediction only has to be good enough for the joints of this run.

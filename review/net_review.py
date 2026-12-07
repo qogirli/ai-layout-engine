@@ -85,7 +85,8 @@ def facts_of(net):
     if isolation: flags.append('isolation')
     if in_keepout: flags.append('keepout')
     if over_gap > 0.5: flags.append('split')
-    return {'net': net, 'class': cls, 'class_width': width, 'planned_amps': trunk.get(net, {}).get('amps'), 'pads': sorted(it.ref for it in pads if getattr(it, 'ref', None)), 'tht_pads': sum(1 for it in pads if it.through),
+    return {'net': net, 'class': cls, 'class_width': width, 'planned_amps': trunk.get(net, {}).get('amps'), 'pads': sorted(it.ref for it in pads if getattr(it, 'ref', None)),
+            'pad_at': {it.ref: [round(it.geom.centroid.x, 2), round(it.geom.centroid.y, 2), 'through' if it.through else it.layers[0]] for it in pads if getattr(it, 'ref', None)}, 'tht_pads': sum(1 for it in pads if it.through),
             'track_mm': {k: round(v, 1) for k, v in length.items()}, 'widths': sorted({round(it.width, 2) for it in tracks}), 'vias': sum(1 for it in mine if it.kind == 'via'),
             'pour_layers': sorted({it.layers[0] for it in mine if it.kind == 'zone'}), 'connections': connections, 'edge_mm': None if edge is None else round(edge, 2), 'nearest_below_preferred': nearest,
             'inside_isolation': isolation, 'in_keepout': in_keepout, 'over_plane_gap_mm': round(over_gap, 1), 'flags': flags}

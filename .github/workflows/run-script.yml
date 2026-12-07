@@ -37,6 +37,8 @@ jobs:
           path: data
       - uses: ./engine/.github/actions/setup
       - name: 运行（输出只写进私有仓库的文件）
+        env:
+          PUBLISH_BRANCH: ${{ inputs.data_ref }}   # 每到一个阶段就把结果目录推到私有仓库，跑到哪一步随时能看
         run: bash "engine/pipeline/${{ inputs.script }}" data ${{ inputs.args }}
       - name: 结果推回私有仓库
         if: always()
