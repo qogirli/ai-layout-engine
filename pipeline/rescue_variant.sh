@@ -138,6 +138,9 @@ note "$(head -1 "$out/pour_crossings.txt" 2>/dev/null)"
 $PY "$pipeline_dir/layout_audit.py" "stage2_kicad/$current.kicad_pcb" "$out/layout_audit" --trunks rules/power_trunks.json > "$out/layout_audit.log" 2>&1
 note "$(grep '^layout audit:' "$out/layout_audit.log" | tail -1)"
 note "pad pairs closer than their rule (placement): $(pad_pair_count "$current")"
+# what the design-rule check of KiCad cannot see: isolation distances between copper of different layers, and copper inside the keep-outs of the screw holes
+$PY "$pipeline_dir/check_across_layers.py" "stage2_kicad/$current.kicad_pcb" ${SCREW_HOLES:+--holes "$SCREW_HOLES"} --trunks rules/power_trunks.json --report "$out/across_layers.json" > "$out/across_layers.log" 2>&1
+note "$(grep '^across layers:' "$out/across_layers.log" | tail -1)"
 # what is still open: for every open joint the way with the fewest blocked cells and what shuts it (counts into the notes, places into corridors.txt)
 if [ "$(open_count "$current")" != 0 ]; then
     $PY "$pipeline_dir/corridor_report.py" "stage2_kicad/$current.kicad_pcb" "$out/corridors.txt" --drc "logs/drc_$current.json" > "$out/corridors.log" 2>&1
