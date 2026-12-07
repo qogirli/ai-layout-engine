@@ -18,6 +18,9 @@ person at the layout tool picks the part up and puts it down where its pads look
 The completion router then joins the pads; what it cannot join shows up in the corridor report again.
 
 PLAN.json: {"relay_nets": [net, ...], "relay_tracks": [{"net": net, "box": [x0, y0, x1, y1], "layers": [...], "min_width_mm": w, "vias": true}, ...], "drop_doubling_tracks_of": [net, ...], "drop_doubling_max_width_mm": 1.0, "parts": [{"ref": "R1", "radius": 12, "rotations": [0, 90, 180, 270], "around": "net" | "R2.1" | [x, y], "shift": [dx, dy], "rotate": deg}]}
+  "flip": true (with "shift" / "rotate"; two-pad surface-mount parts only): the part goes to the other side of the board. The layer names of the footprint are
+  swapped and nothing is mirrored: for a chip resistor or capacitor that is the same part seen from the other side (12-07: a gate resistor had no free
+  place on its side within 30 mm of the gate, the other side under the triac was empty).
   "shift" / "rotate": this move and no search. "force": the best legal place of the search is taken even when the cost says the part could stay. "around": the centre of the search ("net": the copper of the part's net with the fewest pads that is nearest)."""
 import sys, os, re, json, math, collections
 
@@ -220,6 +223,7 @@ for net in plan.get('drop_doubling_tracks_of', []):
         if pieces() == before: dead.append(i); doubling += 1
         else: it.alive = True
     env['rebuild_tree']()
+FLIP_SIDE = {'F.Cu': 'B.Cu', 'B.Cu': 'F.Cu', 'F.CrtYd': 'B.CrtYd', 'B.CrtYd': 'F.CrtYd'}; flipped = set()
 for position, entry in enumerate(plan.get('parts', [])):
     ref = entry['ref']; record = {'ref': ref}; report.append(record)
     # a through-hole part is only moved by an exact "shift" / "rotate" of the plan (12-07: two capacitors across the isolation), never by the search
@@ -227,6 +231,11 @@ for position, entry in enumerate(plan.get('parts', [])):
     if ref not in courtyard or not pads_of.get(ref) or ref in has_zone or (any(pad.through for pad in pads_of[ref]) and not exact): record['result'] = 'not a plain surface-mount part on this board'; continue
     waiting = set(order[position + 1:])
     stripped = strip(ref); env['rebuild_tree']()
+    flip = bool(entry.get('flip')) and exact and len(pads_of[ref]) == 2 and not any(pad.through for pad in pads_of[ref])
+    def turn_over():   # the pads and the courtyard change sides (the tracks on the old side are stripped already)
+        for pad in pads_of[ref]: pad.layers = [FLIP_SIDE.get(layer, layer) for layer in pad.layers]
+        side[ref] = FLIP_SIDE.get(side.get(ref), side.get(ref))
+    if flip: turn_over()
     targets = targets_of(ref, waiting)
     here = legal(ref, 0, 0.0, 0.0); present = cost_of(ref, here, targets, 0.0) if here else (1e9, [])
     record.update({'pads': {pad.ref: pad.net for pad in pads_of[ref]}, 'from': list(origin[ref]), 'cost_before': round(present[0], 2) if here else None, 'links_before': present[1], 'nets_waiting': sorted({pad.net for pad in pads_of[ref] if pad.net} - set(targets))})
@@ -256,10 +265,12 @@ for position, entry in enumerate(plan.get('parts', [])):
     if not scored and len(candidates) == 1: why = []; legal(ref, *candidates[0], why); record['not_legal_because'] = why
     if not scored or (here and scored[0][0][0] > present[0] - max(2.0, 0.25 * present[0]) and 'shift' not in entry and 'rotate' not in entry and not entry.get('force')):   # a move must pay: a quarter of the cost at least
         for i in stripped: items[i].alive = True   # the part stays: its tracks stay too
+        if flip: turn_over()
         env['rebuild_tree'](); record['result'] = 'stays (no legal place is better)'; continue
     (cost, links), (turn, dx, dy), geoms = scored[0]
     for pad in pads_of[ref]: pad.geom = geoms[id(pad)]
     courtyard[ref] = moved(courtyard[ref], ref, turn, dx, dy); dead += stripped; court_tree = STRtree([courtyard[r] for r in court_refs])
+    if flip: flipped.add(ref); record['flipped_to'] = side.get(ref)
     moves[ref] = (round(fx + dx, 4), round(fy + dy, 4), turn); origin[ref] = (fx + dx, fy + dy, degrees)   # the pads are already turned: a later look at this part turns from here
     env['rebuild_tree']()
     record.update({'result': 'moved', 'to': [round(fx + dx, 3), round(fy + dy, 3), (degrees + turn) % 360], 'moved_mm': round(math.hypot(dx, dy), 2), 'turned': turn, 'cost_after': round(cost, 2),
@@ -317,6 +328,7 @@ for match in re.finditer(r'\n\t\((segment|via|arc|footprint|zone)[ \n]', text):
         x, y, turn = moves[reference.group(1)]; angle = (float(at.group(3) or 0.0) + turn) % 360
         rest = turn_angles(block[at.end():], turn) if turn else block[at.end():]
         block = block[:at.start()] + '(at %s %s%s)' % (x, y, '' if abs(angle) < 1e-9 else ' %g' % angle) + rest
+        if reference.group(1) in flipped: block = re.sub(r'"([FB])\.(Cu|Paste|Mask|SilkS|Fab|CrtYd|Adhes)"', lambda m: '"%s.%s"' % ('B' if m.group(1) == 'F' else 'F', m.group(2)), block)
         pieces.append(text[cursor:start]); pieces.append(block); cursor = end; rewritten += 1
     else:
         uuid = re.search(r'\(uuid "?([-0-9a-f]+)"?\)', block)
