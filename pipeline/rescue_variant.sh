@@ -127,6 +127,27 @@ if [ -n "${MORE_VIAS:-}" ]; then
         if [ "$(open_count "$more")" = 0 ] && [ "$(fixable_count "$more")" = 0 ]; then current=$more; else note "added vias not kept"; not_kept "$more" "vias$pass"; break; fi
     done
 fi
+# via arrays (and stacked pours) of the trunks that carry no current in any load case go again (PRUNE_IDLE_VIAS: amps a group carries together at most to count as
+# idle). The currents come from the newest simulation of the passes above (vias set after it have no value: their groups are left alone). Kept only if the
+# refill leaves everything connected and no error to repair
+if [ -n "${PRUNE_IDLE_VIAS:-}" ]; then
+    newest=$(ls -d "$out"/pi_before_vias*/ 2>/dev/null | sort | tail -1)
+    if [ -n "$newest" ] && [ -f "${newest}dc_pi_results.json" ]; then
+        pruned=${name}_pruned
+        $PY "$pipeline_dir/prune_idle_vias.py" "stage2_kicad/$current.kicad_pcb" "stage2_kicad/$pruned.kicad_pcb" --trunks rules/power_trunks.json --pi "${newest}dc_pi_results.json" \
+            --idle "$PRUNE_IDLE_VIAS" --report "$out/prune_idle_vias.json" > "$out/prune_idle_vias.log" 2>&1
+        if [ ! -f "stage2_kicad/$pruned.kicad_pcb" ]; then note "the pruning step wrote no board (see prune_idle_vias.log)"
+        elif grep -q '; vias taken out 0 ' "$out/prune_idle_vias.log" && grep -q 'stacked pours taken out 0$' "$out/prune_idle_vias.log"; then note "$(grep '^prune idle vias:' "$out/prune_idle_vias.log" | tail -1)"
+        else
+            sidecars "$current" "$pruned"; refill "$pruned"
+            echo "== after idle via arrays were taken out" >> "$out/drc_summary.txt"; drc_summary "logs/drc_$pruned.json" | tee -a "$out/drc_summary.txt"
+            note "$(grep '^prune idle vias:' "$out/prune_idle_vias.log" | tail -1); DRC open connections $(open_count "$pruned"), errors to repair $(fixable_count "$pruned")"
+            if [ "$(open_count "$pruned")" = 0 ] && [ "$(fixable_count "$pruned")" = 0 ]; then current=$pruned; else note "pruning not kept"; not_kept "$pruned" pruned; fi
+        fi
+    else
+        note "no simulation result to prune by"
+    fi
+fi
 cp "stage2_kicad/$current.kicad_pcb" "$out/${name}_rescued.kicad_pcb"; cp "logs/drc_$current.json" "$out/drc_${name}_rescued.json"
 for s in kicad_pro kicad_dru clearance_matrix.json; do cp "stage2_kicad/$current.$s" "$out/${name}_rescued.$s"; done
 

@@ -222,7 +222,9 @@ for net in plan.get('drop_doubling_tracks_of', []):
     env['rebuild_tree']()
 for position, entry in enumerate(plan.get('parts', [])):
     ref = entry['ref']; record = {'ref': ref}; report.append(record)
-    if ref not in courtyard or not pads_of.get(ref) or ref in has_zone or any(pad.through for pad in pads_of[ref]): record['result'] = 'not a plain surface-mount part on this board'; continue
+    # a through-hole part is only moved by an exact "shift" / "rotate" of the plan (12-07: two capacitors across the isolation), never by the search
+    exact = 'shift' in entry or 'rotate' in entry
+    if ref not in courtyard or not pads_of.get(ref) or ref in has_zone or (any(pad.through for pad in pads_of[ref]) and not exact): record['result'] = 'not a plain surface-mount part on this board'; continue
     waiting = set(order[position + 1:])
     stripped = strip(ref); env['rebuild_tree']()
     targets = targets_of(ref, waiting)

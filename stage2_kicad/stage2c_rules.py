@@ -100,6 +100,7 @@ for _key, _value in json.loads(os.environ.get('CLEARANCES') or '{}').items():
 #   "derived_classes": [{"name", "parent", "nets", "within_mm", "clearances": {class: mm}}]  a new class that behaves like its parent against every other class (and
 #                      is seen as its parent by the other derived classes), except: "within_mm" between two nets of the class, "clearances" against the named classes.
 #                      "inner_layers": true = the class may use the inner signal layer although its parent may not.
+#                      "clearance_to_all": mm = one distance to every other class (see below).
 #                      Used for (a) nets on the same wire (through a choke winding, an NTC, a current-transformer primary): no mains-to-mains distance between them,
 #                      (b) nodes inside a resistor chain / snubber / start-up chain: mains or bus potential against low voltage, but only a part of it against their
 #                      own chain neighbours (the 0805 / 1206 parts of the chain fix that distance anyway), (c) the floating bootstrap supplies of the power module.
@@ -132,6 +133,13 @@ if os.environ.get('NET_CLASSES'):
     for _derived in _config.get('derived_classes', []):   # the listed exceptions, once every class exists
         for _other, _value in _derived.get('clearances', {}).items():
             if _derived['name'] in derived_parent and _other in CLASSES: pair(_derived['name'], _other, float(_value))
+    # "clearance_to_all": mm = this distance to every other class, on every layer (12-07: the node between two capacitors in series across the isolation belongs
+    # to neither side. Its pads stood 0.3 mm from the plane of each side on the inner layer, so the two capacitors were bridged by 0.6 mm of laminate. Half of
+    # the isolation distance to everything keeps the sum of the two gaps at the whole distance, wherever the node lies)
+    for _derived in _config.get('derived_classes', []):
+        if _derived.get('clearance_to_all') is not None and _derived['name'] in derived_parent:
+            for _other in list(CLASSES):
+                if _other != _derived['name']: pair(_derived['name'], _other, float(_derived['clearance_to_all']))
 
 # CLEARANCE_FLOORS (env, JSON {"A|B": mm}; 12-06, the branches of the high-voltage nets that stayed open once every net had its voltage class): the value a pair of
 # classes has so far (and every pair of classes derived from the two) becomes its PREFERRED distance, the floor is what the checker asks for from now on. The
