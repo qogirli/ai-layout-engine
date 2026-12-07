@@ -13,6 +13,10 @@ usage: check_across_layers.py BOARD [--holes screw_holes.json] [--trunks power_t
    pad is the only free place; a person sets the via beside the pad.
 4. Tracks below the width of their class: the completion router may lay a joint thinner than the class asks when nothing else fits. Short necks at a
    pad are usual; long stretches are not. Counted: nets with more than THIN_LONG mm of such track.
+5. Fingers of poured copper: a strip of a pour narrower than FINGER_WIDTH and longer than FINGER_LONG. They come from a pour outline with a slit (two
+   outlines merged that did not quite touch) or from a pour squeezed between a keep-out and the board edge. A finger that joins two wide areas carries
+   current at a density no rule allows (12-07: the simulation showed one as a peak several times the allowed value); one that ends blind is an
+   etching risk.
 
 Prints counts only. Places, nets and distances go to the report (a file of the data repository).
 """
@@ -99,11 +103,27 @@ for it in items:
         row['narrowest'] = min(row['narrowest'], it.width); row['length_mm'] = round(row['length_mm'] + math.dist(it.ends[0], it.ends[-1]), 2)
 thin_rows = sorted(thin.values(), key=lambda r: -r['length_mm']); thin_long = [r for r in thin_rows if r['length_mm'] > THIN_LONG]
 
+# ---- 5. fingers of poured copper
+from shapely.ops import unary_union
+FINGER_WIDTH, FINGER_LONG = 0.8, 2.0; fingers = []
+for layer in COPPER:
+    for net in sorted({it.net for it in items if it.kind == 'zone' and layer in it.layers}):
+        pour = unary_union([it.geom for it in items if it.net == net and it.kind == 'zone' and layer in it.layers])
+        copper = pour.union(unary_union([it.geom for it in items if it.net == net and it.kind != 'zone' and (layer in it.layers or it.through)]))
+        thin_copper = copper.difference(copper.buffer(-FINGER_WIDTH / 2).buffer(FINGER_WIDTH / 2 + 0.02)).intersection(pour)
+        for part in (thin_copper.geoms if hasattr(thin_copper, 'geoms') else [thin_copper]):
+            if part.is_empty or part.area < 0.5: continue
+            x0, y0, x1, y1 = part.bounds
+            if max(x1 - x0, y1 - y0) >= FINGER_LONG:
+                fingers.append({'net': net, 'layer': layer, 'area_mm2': round(part.area, 2), 'long_mm': round(max(x1 - x0, y1 - y0), 1), 'at': [round(part.centroid.x, 1), round(part.centroid.y, 1)]})
+fingers.sort(key=lambda f: -f['area_mm2'])
+
 report_path = option('--report')
 if report_path:
     json.dump({'isolation_distance': ISOLATION, 'slack_between_layers': SLACK, 'isolation_too_close': isolation, 'holes': holes_report, 'vias_in_smd_pads': vias_in_pads,
-               'tracks_below_class_width': thin_rows}, open(report_path, 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
+               'tracks_below_class_width': thin_rows, 'pour_fingers': fingers}, open(report_path, 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
 print('across layers: isolation pairs too close %d (tracks, vias or pours %d, of them on another layer %d; pad against pad %d); screw holes %d: tracks, vias or pours '
-      'in a keep-out %d, pads in a keep-out %d; vias in SMD pads of their net %d; nets with more than %g mm of track below the class width %d (all such track %.0f mm)'
+      'in a keep-out %d, pads in a keep-out %d; vias in SMD pads of their net %d; nets with more than %g mm of track below the class width %d (all such track %.0f mm); '
+      'fingers of poured copper narrower than %g mm %d'
       % (len(isolation), len(routed), sum(1 for r in routed if not r['same_layer']), len(isolation) - len(routed), len(holes_report), in_keepout, pads_in_keepout,
-         len(vias_in_pads), THIN_LONG, len(thin_long), sum(r['length_mm'] for r in thin_rows)))
+         len(vias_in_pads), THIN_LONG, len(thin_long), sum(r['length_mm'] for r in thin_rows), FINGER_WIDTH, len(fingers)))
