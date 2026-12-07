@@ -12,7 +12,7 @@ mkdir -p "$work"; for s in kicad_pro kicad_dru clearance_matrix.json; do cp "$st
 if [ "$plan" != - ]; then
     python3 "$here/../pipeline/replace_parts.py" "$board" "$work/a.kicad_pcb" --plan "$plan" --pro "$work/a.kicad_pro" --matrix "$work/a.clearance_matrix.json" --report "$work/replace.json" 2>&1 | tail -1 | cut -c1-400
 else cp "$board" "$work/a.kicad_pcb"; fi
-args=(); [ "$hand" != - ] && args=(--hand "$hand")
+args=(); [ "$hand" != - ] && args=(--hand "$hand"); [ -n "${HAND_ONLY:-}" ] && args+=(--hand-only)   # HAND_ONLY=1: only lay and check the tracks by hand (seconds)
 python3 "$here/../pipeline/rescue_router.py" "$work/a.kicad_pcb" "$work/b.kicad_pcb" --nets "$nets" --trunks "$trunks" "${args[@]}" --report "$work/router.json" 2>&1 | grep '^rescue: \(hand\|joints\)' | cut -c1-330
 python3 - "$work/router.json" <<'PY'
 import json, sys

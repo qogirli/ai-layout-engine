@@ -273,7 +273,8 @@ def block_end(start):
             depth -= 1
             if depth == 0: return index + 1
         index += 1
-dead_ids = {items[i].uuid for i in dead if items[i].uuid}; pieces, cursor, taken, rewritten = [], 0, 0, 0
+dead_ids = {items[i].uuid for i in dead if items[i].uuid}; pieces, cursor, taken, rewritten = [], 0, 0, 0; added_zones = 0
+import uuid as uuid_module
 def turn_angles(block, turn):
     def one(match):
         angle = (float(match.group(3) or 0.0) + turn) % 360
@@ -286,6 +287,17 @@ for match in re.finditer(r'\n\t\((segment|via|arc|footprint|zone)[ \n]', text):
     if match.group(1) == 'zone':
         net = re.search(r'\(net (?:\d+ )?"([^"]*)"\)', block[:400]); layer = re.search(r'\(layer "([^"]+)"\)', block[:400]); outline = block.find('(polygon')
         points = [(float(x), float(y)) for x, y in re.findall(r'\(xy ([-\d.]+) ([-\d.]+)\)', block[outline:block.find('\n\t\t)', outline)])] if outline > 0 else []
+        # "add_zones": [{"like": {"net": net, "layer": layer, "box": [x0, y0, x1, y1]}, "name": name, "outline": [[x, y], ...]}, ...]: one more pour with the
+        # settings of the pour of the net on the layer whose outline lies in the box, and with this outline (a pour cut in two by hand: the pour that is found
+        # keeps one part by "set_zone_outline", the copy gets the other part; the filler fills both)
+        for entry in plan.get('add_zones', []):
+            like = entry['like']
+            if entry.get('used') or not net or not layer or len(points) < 3 or like['net'] != net.group(1) or like['layer'] != layer.group(1): continue
+            if not MultiPoint([tuple(like['box'][:2]), tuple(like['box'][2:])]).envelope.buffer(0.01).contains(MultiPoint(points).envelope): continue
+            rows = '\n'.join('\t\t\t\t' + ' '.join('(xy %s %s)' % (x, y) for x, y in entry['outline'][k:k + 6]) for k in range(0, len(entry['outline']), 6))
+            head = block[:outline]; head = re.sub(r'\(uuid "?[-0-9a-f]+"?\)', '(uuid "%s")' % uuid_module.uuid4(), head, count=1)
+            head = re.sub(r'\(name "[^"]*"\)', '(name "%s")' % entry['name'], head, count=1)
+            pieces.append(text[cursor:start]); pieces.append(head + '(polygon\n\t\t\t(pts\n%s\n\t\t\t)\n\t\t)\n\t)\n\t' % rows); cursor = start; entry['used'] = True; added_zones += 1
         if net and layer and len(points) > 2 and zone_dropped(net.group(1), layer.group(1), MultiPoint(points).envelope): pieces.append(text[cursor:match.start()]); cursor = end; taken += 1
         elif net and layer and len(points) > 2:
             # "set_zone_outline": [{"net": net, "layer": layer, "box": [x0, y0, x1, y1], "outline": [[x, y], ...]}, ...]: the pour of the net on the layer whose
@@ -321,5 +333,5 @@ if '--verify' in args and moves:   # read the written board again with the same 
     print('verify: largest area by which a written pad differs from its planned shape %.4f mm2' % worst)
     if worst > 0.02: print('verify FAILED'); sys.exit(1)
 if report_path: json.dump(report, open(report_path, 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
-print('replace parts: asked %d; moved %d; stay %d; nets to lay again %d (%d tracks and vias); tracks that only doubled a pour %d; tracks and vias taken out %d (of %d planned); footprints rewritten %d; largest move %.1f mm; tracks and vias in keepout areas or inside an isolation distance cleared %d'
-      % (len(report), len(moves), len(report) - len(moves), len(plan.get('relay_nets', [])), relaid, doubling, taken, len(dead_ids), rewritten, max((r.get('moved_mm', 0.0) for r in report), default=0.0), cleared))
+print('replace parts: asked %d; moved %d; stay %d; nets to lay again %d (%d tracks and vias); tracks that only doubled a pour %d; tracks and vias taken out %d (of %d planned); footprints rewritten %d; largest move %.1f mm; tracks and vias in keepout areas or inside an isolation distance cleared %d; pours added by hand %d'
+      % (len(report), len(moves), len(report) - len(moves), len(plan.get('relay_nets', [])), relaid, doubling, taken, len(dead_ids), rewritten, max((r.get('moved_mm', 0.0) for r in report), default=0.0), cleared, added_zones))
