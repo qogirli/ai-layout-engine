@@ -62,6 +62,10 @@ EDGE_PREFERRED = float(os.environ.get('RESCUE_EDGE_PREFERRED') or 2.0); EDGE_NEA
 VIA_PAD_GAP = 0.2          # a via ends this far from every surface-mount pad where it can (solder is pulled into a via that touches a pad); closer costs VIA_PAD_COST
 VIA_PAD_COST = 600
 HOLE_CLEARANCE = 0.25
+# a clearance of this size or more between two nets is an isolation distance (mains side against the isolated secondary side). It holds in plan view on
+# EVERY layer and against the planes of the inner layer too, less a small slack for copper that stands on the rim of its own side. 12-07: the checks compared
+# copper of one layer only; three tracks on three layers cut the corner of the isolation band, one of them lay over the corner of the isolated ground plane
+ISOLATION, ACROSS_SLACK = 5.0, 0.3
 VIA_COST_MM = 5.0
 ARRAY_COST_MM = 40.0       # a via array of a trunk costs as much as this detour: a layer change of a power path only when there is no way on the layer
 RIP_PENALTY = 150          # cost of one cell inside the clearance band of a rippable item (a free cell costs 10)
@@ -456,9 +460,14 @@ class Window:
         for layer in COPPER:
             hard, soft = collections.defaultdict(list), collections.defaultdict(list)
             for it in near:
-                if it.net == net or layer not in it.layers: continue
+                if it.net == net: continue
+                need = clearance_of(net, it.net, strict)
+                if need >= ISOLATION:   # the other side of the isolation: on whatever layer it lies, plane or not
+                    if layer not in it.layers or (it.kind == 'zone' and layer in PLANE_LAYERS): need -= ACROSS_SLACK
+                    (soft if rippable(it) and layer in it.layers else hard)[round(need, 3)].append(it.geom); continue
+                if layer not in it.layers: continue
                 if it.kind == 'zone' and layer in PLANE_LAYERS: continue   # a plane gives way (the filler cuts a bay around the new copper)
-                (soft if rippable(it) else hard)[round(clearance_of(net, it.net, strict), 3)].append(it.geom)
+                (soft if rippable(it) else hard)[round(need, 3)].append(it.geom)
             self.hard_base[layer], self.hard_other[layer] = fields(hard, common)
             self.soft_base[layer], self.soft_other[layer] = fields(soft, None)
         # no via on a surface-mount pad of any net, and not closer than the base clearance to the plated holes of the net itself
@@ -505,9 +514,13 @@ def exact_conflicts(net, steps, width, via_diameter, relax, strict, cluster=0):
     for shape, on in (pair for step in steps for pair in step_shapes(step, width, via_diameter, cluster)):
         for i in nearby(shape.buffer(largest_clearance + 0.1)):
             it = items[i]
-            if it.net == net or not (on & set(it.layers)): continue
-            if it.kind == 'zone' and it.layers[0] in PLANE_LAYERS: continue
+            if it.net == net: continue
             need = clearance_of(net, it.net, strict)
+            other_layer = not (on & set(it.layers)) or (it.kind == 'zone' and it.layers[0] in PLANE_LAYERS)
+            if other_layer:
+                if need < ISOLATION: continue
+                if shape.distance(it.geom) < need - ACROSS_SLACK - 0.001: fixed += 1   # isolation holds across the layers; copper of another layer is never ripped for it
+                continue
             if need <= base_clearance + 1e-9: need = max(min(CLEARANCE_FLOOR, need), need - relax)
             if shape.distance(it.geom) < need - 0.001:
                 if rippable(it): soft.add(i)

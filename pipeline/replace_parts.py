@@ -183,7 +183,33 @@ for entry in plan.get('relay_tracks', []):
         if it.kind == 'track' and ((wanted_layers and not wanted_layers & set(it.layers)) or it.width < least - 1e-9): continue
         if it.kind == 'via' and not entry.get('vias'): continue
         it.alive = False; dead.append(i); relaid += 1
+# "drop_locked_vias": [{"net": net, "box": [x0, y0, x1, y1]}, ...]: the vias of a fixed array of the net in the box go as well (12-07: a 3 x 3 array joined two
+# pours of a 4 A net although its through-hole pin reaches the layer of the other pad by itself: nine needless vias that also shut the way of the neighbour net)
+for entry in plan.get('drop_locked_vias', []):
+    x0, y0, x1, y1 = map(float, entry['box']); window = MultiPoint([(x0, y0), (x1, y1)]).envelope
+    for i, it in enumerate(items):
+        if it.alive and it.net == entry['net'] and it.kind == 'via' and window.contains(it.geom): it.alive = False; dead.append(i); relaid += 1
+# "drop_zones": [{"net": net, "layer": layer, "box": [x0, y0, x1, y1]}, ...]: the pours of the net on the layer whose outline lies in the box are taken out
+dropped_zones = plan.get('drop_zones', [])
+def zone_dropped(net, layer, shape):
+    return any(e['net'] == net and e['layer'] == layer and MultiPoint([tuple(e['box'][:2]), tuple(e['box'][2:])]).envelope.buffer(0.01).contains(shape) for e in dropped_zones)
+for it in items:
+    if it.alive and it.kind == 'zone' and zone_dropped(it.net, it.layers[0], it.geom): it.alive = False; relaid += 1
 if relaid: env['rebuild_tree']()
+# "clear_forbidden": true: every free track / via that lies in a keepout area of its layer, or closer in plan view than an isolation distance to copper of
+# the other side on any layer (a plane too), is taken out; the completion router lays these connections again and knows both rules (12-07: tracks beside
+# screw holes, and tracks of the mains side across the corner of the isolation band on three layers)
+cleared = 0
+if plan.get('clear_forbidden'):
+    for i, it in enumerate(items):
+        if not it.alive or it.kind not in ('track', 'via') or it.locked: continue
+        for j in env['nearby'](it.geom.buffer(env['largest_clearance'] + 0.1)):
+            other = items[j]
+            if j == i or not other.alive or other.net == it.net and other.kind != 'keepout': continue
+            if other.kind == 'keepout': bad = bool(set(other.layers) & set(it.layers)) and it.geom.intersects(other.geom)
+            else: need = env['clearance_of'](it.net, other.net, True); bad = need >= env['ISOLATION'] and it.geom.distance(other.geom) < need - env['ACROSS_SLACK'] - 0.001
+            if bad: it.alive = False; dead.append(i); cleared += 1; break
+    if cleared: env['rebuild_tree']()
 for net in plan.get('drop_doubling_tracks_of', []):
     def pieces(): return sorted(sorted(items[i].ref for i in component if items[i].kind == 'pad') for component in components(net))
     before = pieces()
@@ -253,11 +279,24 @@ def turn_angles(block, turn):
         angle = (float(match.group(3) or 0.0) + turn) % 360
         return '(at %s %s%s)' % (match.group(1), match.group(2), '' if abs(angle) < 1e-9 else ' %g' % angle)
     return re.sub(r'\(at ([-\d.]+) ([-\d.]+)(?: ([-\d.]+))?\)', one, block)
-for match in re.finditer(r'\n\t\((segment|via|arc|footprint)[ \n]', text):
+for match in re.finditer(r'\n\t\((segment|via|arc|footprint|zone)[ \n]', text):
     start = match.start() + 2
     if start < cursor: continue
     end = block_end(start); block = text[start:end]
-    if match.group(1) == 'footprint':
+    if match.group(1) == 'zone':
+        net = re.search(r'\(net (?:\d+ )?"([^"]*)"\)', block[:400]); layer = re.search(r'\(layer "([^"]+)"\)', block[:400]); outline = block.find('(polygon')
+        points = [(float(x), float(y)) for x, y in re.findall(r'\(xy ([-\d.]+) ([-\d.]+)\)', block[outline:block.find('\n\t\t)', outline)])] if outline > 0 else []
+        if net and layer and len(points) > 2 and zone_dropped(net.group(1), layer.group(1), MultiPoint(points).envelope): pieces.append(text[cursor:match.start()]); cursor = end; taken += 1
+        elif net and layer and len(points) > 2:
+            # "set_zone_outline": [{"net": net, "layer": layer, "box": [x0, y0, x1, y1], "outline": [[x, y], ...]}, ...]: the pour of the net on the layer whose
+            # outline lies in the box gets this outline (a pour drawn by hand where the planned one made a needless layer change; the filler keeps the distances)
+            for entry in plan.get('set_zone_outline', []):
+                if entry['net'] != net.group(1) or entry['layer'] != layer.group(1) or entry.get('used'): continue
+                if not MultiPoint([tuple(entry['box'][:2]), tuple(entry['box'][2:])]).envelope.buffer(0.01).contains(MultiPoint(points).envelope): continue
+                close = start + outline + (block_end(start + outline) - (start + outline))
+                rows = '\n'.join('\t\t\t\t' + ' '.join('(xy %s %s)' % (x, y) for x, y in entry['outline'][k:k + 6]) for k in range(0, len(entry['outline']), 6))
+                pieces.append(text[cursor:start + outline]); pieces.append('(polygon\n\t\t\t(pts\n%s\n\t\t\t)\n\t\t)' % rows); cursor = close; entry['used'] = True; rewritten += 1; break
+    elif match.group(1) == 'footprint':
         reference = re.search(r'\(property "Reference" "([^"]*)"', block)
         if not reference or reference.group(1) not in moves: continue
         at = re.search(r'\(at ([-\d.]+) ([-\d.]+)(?: ([-\d.]+))?\)', block)
@@ -282,5 +321,5 @@ if '--verify' in args and moves:   # read the written board again with the same 
     print('verify: largest area by which a written pad differs from its planned shape %.4f mm2' % worst)
     if worst > 0.02: print('verify FAILED'); sys.exit(1)
 if report_path: json.dump(report, open(report_path, 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
-print('replace parts: asked %d; moved %d; stay %d; nets to lay again %d (%d tracks and vias); tracks that only doubled a pour %d; tracks and vias taken out %d (of %d planned); footprints rewritten %d; largest move %.1f mm'
-      % (len(report), len(moves), len(report) - len(moves), len(plan.get('relay_nets', [])), relaid, doubling, taken, len(dead_ids), rewritten, max((r.get('moved_mm', 0.0) for r in report), default=0.0)))
+print('replace parts: asked %d; moved %d; stay %d; nets to lay again %d (%d tracks and vias); tracks that only doubled a pour %d; tracks and vias taken out %d (of %d planned); footprints rewritten %d; largest move %.1f mm; tracks and vias in keepout areas or inside an isolation distance cleared %d'
+      % (len(report), len(moves), len(report) - len(moves), len(plan.get('relay_nets', [])), relaid, doubling, taken, len(dead_ids), rewritten, max((r.get('moved_mm', 0.0) for r in report), default=0.0), cleared))

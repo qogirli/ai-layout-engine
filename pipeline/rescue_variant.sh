@@ -46,6 +46,13 @@ pad_pair_count() { $PY -c "import json, sys; pads = lambda v: all('pad' in i.get
 
 current=${name}_rescue0
 cp "$board" "stage2_kicad/$current.kicad_pcb"
+# keepout areas round the screw holes (SCREW_HOLES: a hole list of the data repository): the filler cuts pours and planes there on every layer, the tracks
+# and vias that stand in them are taken out by the re-place step ("clear_forbidden" of its plan) and laid again by the completion rounds
+if [ -n "${SCREW_HOLES:-}" ] && [ -f "$SCREW_HOLES" ]; then
+    $PY "$pipeline_dir/add_screw_keepouts.py" "stage2_kicad/$current.kicad_pcb" "stage2_kicad/$current.keepouts.kicad_pcb" --holes "$SCREW_HOLES" > "$out/screw_keepouts.log" 2>&1 \
+        && mv "stage2_kicad/$current.keepouts.kicad_pcb" "stage2_kicad/$current.kicad_pcb"
+    note "$(grep '^screw keepouts:' "$out/screw_keepouts.log" | tail -1)"
+fi
 [ -n "${PLANE_ZONE_CLEARANCE_MM:-}" ] && $PY stage2_kicad/zone_clearance.py "stage2_kicad/$current.kicad_pcb" plane_ "$PLANE_ZONE_CLEARANCE_MM" > "$out/zone_clearance.log" 2>&1
 $KICAD_PYTHON stage2_kicad/stage2c_rules.py "stage2_kicad/$current.kicad_pcb" > "$out/rules.log" 2>&1
 refill "$current"
